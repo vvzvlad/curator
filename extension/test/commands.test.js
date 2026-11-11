@@ -4447,6 +4447,18 @@ describe("tab_discarded guard (#68)", () => {
     },
   );
 
+  it("get_text on a tab that is not loaded but NOT flagged discarded => tab_discarded", async () => {
+    // The browser can leave a tab `status:"unloaded"` with `discarded:false`; injecting into it
+    // fails with the same opaque manifest error, so it must get the same honest code.
+    chromeWithOneTab("https://x/", { discarded: false, status: "unloaded" });
+    const exec = vi.spyOn(chrome.scripting, "executeScript");
+    const res = await dispatchCommand(frame(CMD_GET_TEXT, { tabId: 5 }), ctx());
+    expect(res.ok).toBe(false);
+    expect(res.error.code).toBe("tab_discarded");
+    expect(res.error.message).toMatch(/wake_tab/);
+    expect(exec).not.toHaveBeenCalled();
+  });
+
   it("wait_for urlMatches is NOT gated: a discarded tab still waits on its url", async () => {
     // urlMatches reads ONLY chrome.tabs.get().url — which a discarded tab answers — so an agent
     // can legitimately wait for a discarded tab to wake or navigate. It must NOT be tab_discarded.
@@ -4467,7 +4479,7 @@ describe("tab_discarded guard (#68)", () => {
     expect(res.error.code).toBe("no_such_tab");
   });
 
-  it("a LIVE (non-discarded) tab is NOT tab_discarded — the guard fires only on discarded", async () => {
+  it("a LIVE tab (neither discarded nor unloaded) is NOT tab_discarded", async () => {
     chromeWithOneTab("https://x/");
     chrome.__state.scriptResults = [{ result: { found: true, text: "ok", totalBytes: 2 } }];
     const res = await dispatchCommand(frame(CMD_GET_TEXT, { tabId: 5 }), ctx());
@@ -4510,6 +4522,16 @@ describe("wake_tab (#68)", () => {
     // It genuinely waited: the tab is loaded and no longer discarded.
     expect(chrome.__state.tabs[0].status).toBe("complete");
     expect(chrome.__state.tabs[0].discarded).toBe(false);
+  });
+
+  it("a not-loaded tab without the discarded flag is a real wake (was_discarded:true)", async () => {
+    chromeWithOneTab("https://x/", { discarded: false, status: "unloaded" });
+    const c = fakeClock();
+    const res = await dispatchCommand(
+      frame(CMD_WAKE_TAB, { tabId: 5, timeoutMs: 5000 }),
+      ctx({ now: c.now, sleep: c.sleep }),
+    );
+    expect(res).toEqual({ ok: true, result: { wasDiscarded: true } });
   });
 
   it("a LIVE tab still reloads (was_discarded:false) — a real reload, not a no-op", async () => {

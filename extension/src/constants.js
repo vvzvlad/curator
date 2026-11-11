@@ -269,7 +269,9 @@ export const ERR_NO_SUCH_TAB = "no_such_tab";
 // "wrong scheme" either. Yet every injecting/attaching verb fails on it with the opaque "Extension
 // manifest must request permission…" — a message that blames the manifest for a tab that only needs
 // waking. Its OWN code so the agent stops fixing the manifest and calls wake_tab (or navigate_tab to
-// its url) instead. Read BEFORE the injection from `chrome.tabs.get(tabId).discarded`.
+// its url) instead. Read BEFORE the injection from `chrome.tabs.get(tabId)`: `discarded`, or
+// `status:"unloaded"` — a tab the browser has not loaded without flagging it discarded fails the
+// same way.
 export const ERR_TAB_DISCARDED = "tab_discarded";
 export const ERR_NO_WINDOW = "no_window";
 export const ERR_JS_DISABLED = "js_disabled";

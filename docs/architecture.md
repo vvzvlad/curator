@@ -1287,7 +1287,9 @@ CSP-директиве страницы `script-src 'unsafe-eval'` — там, �
 `execute_js`, `wait_for` c селектором, вербы `chrome.debugger`, …) падает на ней с невнятным
 «Cannot access contents of the page. Extension manifest must request permission…». Это не
 `no_such_tab` (вкладка есть) и не `precondition_failed` «не тот scheme» (url обычно http/https),
-поэтому у неё **свой** код `tab_discarded`: расширение читает `tab.discarded` сразу после
+поэтому у неё **свой** код `tab_discarded`. Так же падает вкладка со `status: "unloaded"` без
+флага `discarded` — ещё не загруженная или с упавшим процессом страницы, — и код у неё тот же:
+расширение читает `tab.discarded` и `tab.status` сразу после
 `chrome.tabs.get` — **до** инъекции, порядок `no_such_tab` → `tab_discarded` → `isHttpUrl` — и
 отказывает честно, чтобы агент **разбудил** вкладку, а не чинил несуществующий баг манифеста.
 Гейт стоит на всех инжектящих/цепляющих вербах (`get_text`, `execute_js`, `start_js`, `poll_job`,

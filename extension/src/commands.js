@@ -87,20 +87,26 @@ export function isHttpUrl(url) {
   return u.protocol === "http:" || u.protocol === "https:";
 }
 
-// A DISCARDED tab is one the browser unloaded from memory. It still exists (`chrome.tabs.get`
-// answers `discarded:true` and its url), but injecting into it or attaching the debugger fails
-// with an opaque "Extension manifest must request permission…" error. So every verb that
-// injects or attaches refuses with `tab_discarded` first — a code the agent can act on
-// (wake_tab, or navigate_tab to its url).
+// A tab is ASLEEP when it exists but holds no loaded document: DISCARDED (the browser unloaded
+// it from memory, `discarded:true`) or `status:"unloaded"` without that flag — not loaded yet, or
+// its renderer is gone. Either way `chrome.tabs.get` answers with its url, but injecting into it or
+// attaching the debugger fails with an opaque "Extension manifest must request permission…"
+// error that blames the manifest for a tab that only needs waking.
+function isAsleep(tab) {
+  return !!tab && (!!tab.discarded || tab.status === "unloaded");
+}
+
+// Every verb that injects or attaches refuses an asleep tab with `tab_discarded` first — a code
+// the agent can act on (wake_tab, or navigate_tab to its url).
 //
-// Returns a `fail(...)` outcome when `tab` is discarded, else `null` (caller proceeds). Placed
+// Returns a `fail(...)` outcome when `tab` is asleep, else `null` (caller proceeds). Placed
 // AFTER the existence check (a thrown `tabs.get` is `no_such_tab`) and BEFORE `isHttpUrl`, so the
-// honest "it's discarded" is not hidden behind the scheme guard.
+// honest "it's not loaded" is not hidden behind the scheme guard.
 function discardedFail(tab, tabId) {
-  if (tab && tab.discarded) {
+  if (isAsleep(tab)) {
     return fail(
       ERR_TAB_DISCARDED,
-      `tab ${tabId} is discarded (unloaded from memory by the browser); ` +
+      `tab ${tabId} is not loaded (discarded, not loaded yet, or its renderer is gone);` +
         `wake it with wake_tab (or navigate_tab to its url) before injecting`,
     );
   }
@@ -3231,8 +3237,8 @@ async function executeJsDebugger(params) {
 
 // --- wake_tab: wake a discarded tab -----------------------------------------
 //
-// wake_tab {tabId, timeoutMs} -> {wasDiscarded}. The cure for `tab_discarded`: the browser
-// unloaded the tab from memory (`tab.discarded === true`), so every injecting/attaching verb
+// wake_tab {tabId, timeoutMs} -> {wasDiscarded}. The cure for `tab_discarded`: the tab is asleep
+// (discarded or never loaded, see `isAsleep`), so every injecting/attaching verb
 // answers the opaque "Extension manifest must request permission…". `chrome.tabs.reload`
 // re-materialises a discarded tab, and then we WAIT for it to finish loading (`status:complete`)
 // so the caller can inject the moment wake_tab returns — the whole point is to leave the tab
@@ -3257,7 +3263,7 @@ async function wakeTab(params, nowFn, sleep) {
   } catch {
     return fail(ERR_NO_SUCH_TAB, `no such tab: ${params.tabId}`);
   }
-  const wasDiscarded = !!tab.discarded;
+  const wasDiscarded = isAsleep(tab);
   const budget = clampWaitMs(params.timeoutMs);
   if (budget === null) {
     return fail(ERR_PRECONDITION_FAILED, "wake_tab timeoutMs must be a positive integer");
