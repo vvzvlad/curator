@@ -123,6 +123,9 @@ def test_mcp_tools_list_exposes_every_phase11_tool(tmp_path):
         "set_focus_emulation",
         # The WebSocket-capture trio (wave 21): the first DATA-BEARING CDP verbs.
         "start_ws_capture", "read_ws_frames", "stop_ws_capture",
+        # The capture's HTTP requests, viewport emulation and the performance trace.
+        "list_network_requests", "get_network_request", "set_viewport",
+        "start_trace", "stop_trace",
         # screenshot: the picture twin of get_text (hybrid cheap/debugger capture).
         "screenshot",
         # Page notes left with Tack (§16 item 26): read them, close the applied ones.

@@ -1525,8 +1525,9 @@ async def set_focus_emulation(app, *, instance: str, tab_id: int, enabled: bool,
     and visible — no timer throttling, ``document.hasFocus()`` true, ``document.visibilityState``
     ``visible``, so IntersectionObserver feeds load — WITHOUT taking the screen from the human
     (measured on avito). STATEFUL by nature: the
-    emulation holds ONLY while the debugger stays attached, so ``enabled=true`` attaches and
-    KEEPS the debugger attached, and ``enabled=false`` turns it off and detaches.
+    emulation holds ONLY while the debugger stays attached, so ``enabled=true`` joins the tab's
+    debugger session (attaching if there is none) and holds it, and ``enabled=false`` turns the
+    emulation off and releases that hold.
 
     Gated at the extension edge by the SINGLE JS & Debugger checkbox (``allow_execute_js``),
     exactly like execute_js. But UNLIKE execute_js it carries no arbitrary code and writes NO
@@ -1537,13 +1538,16 @@ async def set_focus_emulation(app, *, instance: str, tab_id: int, enabled: bool,
     as an ordinary read and is NOT in ``_AUDITED_COMMANDS``. The absence of a row here is a property
     of THIS verb, not of the debugger path.
 
-    Refused while paused (it drives the browser). ``debugger_attach`` comes back when the
-    debugger cannot attach — DevTools is open on the tab, or another client already holds it
-    (a tab takes one debugger client). MUTUALLY EXCLUSIVE with ws capture in BOTH directions:
-    ``enabled=true`` on a tab held by an active ``start_ws_capture`` is refused up front with
-    ``debugger_attach`` (and ``enabled=false`` never detaches a live capture — a capture tab is
-    not focus emulation's to release)."""
-    await _ensure_not_paused(app)
+    The enable is refused while paused (it drives the browser). ``enabled=false`` is teardown: NOT
+    refused while paused and NOT behind the checkbox, like the ``set_viewport`` reset, so a stop
+    can always drop the hold. ``debugger_attach`` comes back when the
+    debugger cannot attach — DevTools is open on the tab, or a foreign client already holds it
+    (a tab takes one debugger client). The extension's own debugger features SHARE that one
+    session: focus emulation joins a tab already under a capture, viewport or trace, and
+    ``enabled=false`` releases only focus emulation — the session detaches when its last user
+    leaves."""
+    if enabled:
+        await _ensure_not_paused(app)
     result = await _command(
         app, instance, protocol.CMD_SET_FOCUS_EMULATION, {"tabId": tab_id, "enabled": enabled},
         auth_ctx=auth_ctx, expected_session=expected_session,
@@ -1555,21 +1559,21 @@ async def set_focus_emulation(app, *, instance: str, tab_id: int, enabled: bool,
 async def start_ws_capture(app, *, instance: str, tab_id: int,
                            auth_ctx: str | None = None,
                            expected_session: str | None = None) -> dict:
-    """Start capturing a tab's WebSocket frames via chrome.debugger; answers ``{ok}`` (§12).
+    """Start capturing a tab's network traffic via chrome.debugger; answers ``{ok}`` (§12).
 
-    The FIRST data-bearing verb down the CDP path. It attaches the debugger and turns on
+    The FIRST data-bearing verb down the CDP path. It joins the tab's debugger session and turns on
     ``Network.*`` delivery so the extension buffers the tab's WS frames for :func:`read_ws_frames`
-    to drain. Because those frames ship PAGE DATA out — a messenger's conversation, i.e. phones,
+    to drain AND its HTTP requests for :func:`list_network_requests` /
+    :func:`get_network_request`. Because that traffic ships PAGE DATA out — a messenger's conversation, i.e. phones,
     sums, addresses — this is gated EXACTLY like ``execute_js`` (the single JS & Debugger checkbox
     at the extension edge) AND — UNLIKE ``set_focus_emulation`` — writes a ``js_audit`` row before
     the send: the verb carries no caller code, so a synthetic ``code`` marker
     (``[ws_capture:start]``) stands in, and what the row durably fixes is WHO opened the read
     channel, WHEN and on WHICH tab (:func:`src.ext.commands.send_command` audits it).
 
-    MUTUALLY EXCLUSIVE with focus emulation per tab — one debugger client per tab — so a tab
-    already held by ``set_focus_emulation`` or an active capture answers ``debugger_attach``. The
-    exclusion is SYMMETRIC: the reverse also holds, so ``set_focus_emulation`` refuses a tab this
-    capture already owns rather than detaching it. Refused while paused (it drives the browser). ``no_such_tab`` / ``precondition_failed`` guard a
+    SHARES the tab's debugger session with focus emulation, viewport and trace; a second start on a
+    capturing tab is ``precondition_failed`` («already running»), and ``debugger_attach`` means a
+    foreign client (DevTools) holds the tab. Refused while paused (it drives the browser). ``no_such_tab`` / ``precondition_failed`` guard a
     vanished or non-http tab. ANTI-BOT COST: ``Network.enable`` is detectable and the browser shows
     its «идёт отладка» bar for the WHOLE capture window — the exposure lasts as long as the read
     channel stays open, not just an instant."""
@@ -1633,10 +1637,11 @@ async def read_ws_frames(app, *, instance: str, tab_id: int, max_bytes: int | No
 async def stop_ws_capture(app, *, instance: str, tab_id: int,
                           auth_ctx: str | None = None,
                           expected_session: str | None = None) -> dict:
-    """Stop a tab's WebSocket capture — best-effort ``Network.disable`` + detach; ``{ok}`` (§12).
+    """Stop a tab's network capture — best-effort ``Network.disable`` + release; ``{ok}`` (§12).
 
-    Pure IDEMPOTENT teardown: it disables the Network domain, detaches the debugger and drops the
-    tab's buffer. A tab with no active capture is an idempotent ``{ok: true}``. NOT refused while
+    Pure IDEMPOTENT teardown: it disables the Network domain, drops the tab's buffers (WS frames and
+    HTTP requests) and releases the capture's hold on the debugger session, which detaches unless
+    focus emulation, a viewport or a trace still holds it. A tab with no active capture is an idempotent ``{ok: true}``. NOT refused while
     paused and NOT behind the checkbox — teardown must always be able to run, including after the
     checkbox was turned off mid-capture, so the «идёт отладка» bar and the anti-bot exposure can
     always be ended.
@@ -1647,6 +1652,164 @@ async def stop_ws_capture(app, *, instance: str, tab_id: int,
     await _command(app, instance, protocol.CMD_STOP_WS_CAPTURE, {"tabId": tab_id},
                    auth_ctx=auth_ctx, expected_session=expected_session)
     return {"ok": True}
+
+
+async def list_network_requests(app, *, instance: str, tab_id: int,
+                                url_contains: str | None = None, max_bytes: int | None = None,
+                                auth_ctx: str | None = None,
+                                expected_session: str | None = None) -> dict:
+    """List the HTTP requests a running capture recorded — ``{ok, requests, total, omitted, dropped}``.
+
+    The HTTP half of :func:`start_ws_capture`: the same ``Network.*`` delivery records every request
+    the tab makes after the start. A NON-draining read of the in-memory buffer (the same rows come
+    back on the next call), so — like :func:`read_ws_frames` — no second ``js_audit`` row and NOT
+    refused while paused: it never reaches the page.
+
+    Each row is ``{id, method, url, type, status, mime, size, failed, ts}`` — no headers, a long url
+    cut. ``url_contains`` keeps rows whose url contains it (case-insensitive). The NEWEST matching
+    rows that fit ``max_bytes`` (default 40 kB) come back in chronological order; ``total`` counts
+    every match, ``omitted`` the matches left out by the budget, ``dropped`` the requests the ring
+    evicted since the start. A tab with no capture is ``precondition_failed``."""
+    limit = _validate_max_bytes(max_bytes)
+    params: dict = {"tabId": tab_id, "maxBytes": limit}
+    if url_contains is not None:
+        params["urlContains"] = url_contains
+    result = await _command(app, instance, protocol.CMD_LIST_NETWORK_REQUESTS, params,
+                            auth_ctx=auth_ctx, expected_session=expected_session)
+    return {
+        "ok": True,
+        "requests": result.get("requests") or [],
+        "total": result.get("total") or 0,
+        "omitted": result.get("omitted") or 0,
+        "dropped": result.get("dropped") or 0,
+    }
+
+
+async def get_network_request(app, *, instance: str, tab_id: int, request_id: str,
+                              max_bytes: int | None = None, auth_ctx: str | None = None,
+                              expected_session: str | None = None) -> dict:
+    """One captured request in full, with its response body — ``{ok, request, body, …}`` (§12).
+
+    ``request`` is ``{id, method, url, redirects, type, status, mime, size, failed, ts,
+    request_headers, post_data, response_headers}``; ``redirects`` lists the urls before the final
+    one. The body is fetched with ``Network.getResponseBody`` on the live debugger session, so this
+    reaches the browser and is refused while paused; no ``js_audit`` row (the capture was audited
+    at :func:`start_ws_capture`).
+
+    ``body`` is the text cut at ``max_bytes`` (default 40 kB; then ``truncated`` + ``total_bytes``),
+    ``{binary, size}`` for a binary body, or ``None`` with the browser's ``reason`` when it no longer
+    has the body. No capture, or an id the capture does not hold, is ``precondition_failed``."""
+    await _ensure_not_paused(app)
+    limit = _validate_max_bytes(max_bytes)
+    params: dict = {"tabId": tab_id, "requestId": request_id, "maxBytes": limit}
+    result = await _command(app, instance, protocol.CMD_GET_NETWORK_REQUEST, params,
+                            auth_ctx=auth_ctx, expected_session=expected_session)
+    raw = result.get("request") or {}
+    out: dict = {
+        "ok": True,
+        "request": {
+            "id": raw.get("id"),
+            "method": raw.get("method"),
+            "url": raw.get("url"),
+            "redirects": raw.get("redirects") or [],
+            "type": raw.get("type"),
+            "status": raw.get("status"),
+            "mime": raw.get("mime"),
+            "size": raw.get("size"),
+            "failed": raw.get("failed"),
+            "ts": raw.get("ts"),
+            "request_headers": raw.get("requestHeaders") or {},
+            "post_data": raw.get("postData"),
+            "response_headers": raw.get("responseHeaders"),
+        },
+        "body": result.get("body"),
+    }
+    if result.get("truncated"):
+        out["truncated"] = True
+        out["total_bytes"] = result.get("totalBytes")
+    if result.get("reason") is not None:
+        out["reason"] = result.get("reason")
+    return out
+
+
+async def set_viewport(app, *, instance: str, tab_id: int, width: int | None = None,
+                       height: int | None = None, device_scale_factor: float | None = None,
+                       mobile: bool = False, auth_ctx: str | None = None,
+                       expected_session: str | None = None) -> dict:
+    """Emulate a viewport size on a tab via chrome.debugger (§12).
+
+    With ``width`` and/or ``height``: ``Emulation.setDeviceMetricsOverride`` on the tab's shared
+    debugger session, held until cleared — answers ``{ok, width, height, device_scale_factor,
+    mobile}``; an omitted dimension or scale factor is 0, CDP's "keep the real one". A repeat call
+    re-sends the override. Gated like ``set_focus_emulation``: the JS & Debugger checkbox at the
+    extension edge, refused while paused, no ``js_audit`` row (it sends no code and reads nothing).
+
+    With neither: clear the override and release the session — ``{ok, cleared}``. That is teardown:
+    idempotent, NOT refused while paused and NOT behind the checkbox, like ``stop_ws_capture``."""
+    if width is None and height is None:
+        await _command(app, instance, protocol.CMD_SET_VIEWPORT, {"tabId": tab_id},
+                       auth_ctx=auth_ctx, expected_session=expected_session)
+        return {"ok": True, "cleared": True}
+    await _ensure_not_paused(app)
+    params: dict = {"tabId": tab_id, "mobile": bool(mobile)}
+    if width is not None:
+        params["width"] = width
+    if height is not None:
+        params["height"] = height
+    if device_scale_factor is not None:
+        params["deviceScaleFactor"] = device_scale_factor
+    result = await _command(app, instance, protocol.CMD_SET_VIEWPORT, params,
+                            auth_ctx=auth_ctx, expected_session=expected_session)
+    return {
+        "ok": True,
+        "width": result.get("width"),
+        "height": result.get("height"),
+        "device_scale_factor": result.get("deviceScaleFactor"),
+        "mobile": bool(result.get("mobile")),
+    }
+
+
+# --- performance trace (§12) -------------------------------------------------
+async def start_trace(app, *, instance: str, tab_id: int, auth_ctx: str | None = None,
+                      expected_session: str | None = None) -> dict:
+    """Start a performance trace on a tab via chrome.debugger; answers ``{ok}`` (§12).
+
+    ``Tracing.start`` with the categories chrome-devtools-mcp's ``performance_start_trace``
+    records, on the tab's shared debugger session. DATA-BEARING — the trace carries the page's
+    URLs, script names and screenshots — so it is gated EXACTLY like :func:`start_ws_capture`: the
+    JS & Debugger checkbox at the extension edge and a ``js_audit`` row before the send, whose
+    synthetic ``code`` marker ``[trace:start]`` fixes WHO started it, WHEN and on WHICH tab. Refused
+    while paused. A second start on a tracing tab, or a trace the browser refuses,
+    is ``precondition_failed``."""
+    await _ensure_not_paused(app)
+    params: dict = {"tabId": tab_id, "code": "[trace:start]"}
+    await _command(app, instance, protocol.CMD_START_TRACE, params,
+                   auth_ctx=auth_ctx, expected_session=expected_session)
+    return {"ok": True}
+
+
+async def stop_trace(app, *, instance: str, tab_id: int,
+                     timeout_ms: int | None = None, auth_ctx: str | None = None,
+                     expected_session: str | None = None) -> dict:
+    """Stop a tab's trace and save it as a file; answers ``{ok, path, bytes}`` (§12).
+
+    The extension ends the trace, reads it to the end, releases the debugger session and saves the
+    JSON — a file the DevTools Performance panel loads — into the browser's download directory
+    through ``chrome.downloads``: the MCP server runs remotely and cannot write the laptop's disk
+    (see :func:`download_file`), named ``trace-<tab_id>-<ms>.json``. ``timeout_ms`` bounds the wait for the trace and the
+    download together; clamped to EXECUTE_JS_MAX_TIMEOUT_MS and defaulting to that ceiling.
+
+    Teardown, so NOT refused while paused and not behind the checkbox. No trace on the tab — never
+    started, or the debugger detached mid-trace (the tab closed, DevTools opened) — is
+    ``precondition_failed``."""
+    wait_ms = _clamp_timeout_ms(app, timeout_ms)
+    if wait_ms is None:
+        wait_ms = app.state.settings.execute_js_max_timeout_ms
+    params: dict = {"tabId": tab_id, "timeoutMs": wait_ms}
+    result = await _command(app, instance, protocol.CMD_STOP_TRACE, params, auth_ctx=auth_ctx,
+                            expected_session=expected_session,
+                            cmd_timeout_ms=_wait_budget_ms(app, wait_ms))
+    return {"ok": True, "path": result.get("path"), "bytes": result.get("bytes")}
 
 
 async def navigate_tab(app, *, instance: str, tab_id: int, url: str,

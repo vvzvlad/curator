@@ -525,7 +525,7 @@ async def test_close_and_focus_send_commands(tmp_path):
 
 
 # --- set_focus_emulation (§12, wave 18 — the chrome.debugger foundation) ------
-async def test_set_focus_emulation_sends_enabled_and_returns_it(tmp_path):
+async def test_set_focus_emulation_sends_enabled_and_disable_runs_while_paused(tmp_path):
     db = await _make_db(tmp_path)
     reg = Registry()
     cs, ws = _put_conn(reg, "main")
@@ -540,7 +540,14 @@ async def test_set_focus_emulation_sends_enabled_and_returns_it(tmp_path):
     assert f_on["params"] == {"tabId": 9, "enabled": True}
     assert out_on == {"ok": True, "enabled": True}
 
-    # disable: the false flag rides through and the response is reflected.
+    # Under a stop the enable is refused before the socket; the disable is teardown and runs,
+    # so the stop can always drop focus emulation's hold on the debugger session.
+    await db.write(lambda c: pause_ops.stop(c, now=tools._now_ms()))
+    sent = len(ws.sent)
+    with pytest.raises(tools.ToolError) as ei:
+        await tools.set_focus_emulation(app, instance="main", tab_id=9, enabled=True)
+    assert ei.value.code == "stopped"
+    assert len(ws.sent) == sent
     out_off, f_off = await _run_with_response(
         lambda: tools.set_focus_emulation(app, instance="main", tab_id=9, enabled=False),
         cs, ws, {"enabled": False},
@@ -676,6 +683,131 @@ async def test_stop_ws_capture_runs_even_while_paused(tmp_path):
     )
     assert f["command"] == protocol.CMD_STOP_WS_CAPTURE
     assert out == {"ok": True}
+
+
+# --- the capture's HTTP requests, viewport, performance trace (§12) ----------
+async def _paused_app(tmp_path):
+    db = await _make_db(tmp_path)
+    reg = Registry()
+    cs, ws = _put_conn(reg, "main")
+    app = _app(db, reg)
+    await db.write(lambda c: pause_ops.stop(c, now=tools._now_ms()))
+    return app, cs, ws
+
+
+async def test_list_network_requests_forwards_the_filter_and_runs_while_paused(tmp_path):
+    # A non-draining read of the in-memory buffer never reaches the page: like read_ws_frames it
+    # stays available under a stop.
+    app, cs, ws = await _paused_app(tmp_path)
+    rows = [{"id": "r1", "method": "GET", "url": "https://x/a", "type": "Fetch", "status": 200,
+             "mime": "text/html", "size": 3, "failed": None, "ts": 1.0}]
+    out, f = await _run_with_response(
+        lambda: tools.list_network_requests(app, instance="main", tab_id=7, url_contains="/a"),
+        cs, ws, {"requests": rows, "total": 4, "omitted": 3, "dropped": 1},
+    )
+    assert f["command"] == protocol.CMD_LIST_NETWORK_REQUESTS
+    assert f["params"] == {"tabId": 7, "maxBytes": tools.DEFAULT_MAX_BYTES, "urlContains": "/a"}
+    assert out == {"ok": True, "requests": rows, "total": 4, "omitted": 3, "dropped": 1}
+    with pytest.raises(tools.ToolError) as ei:
+        await tools.list_network_requests(app, instance="main", tab_id=7, max_bytes=0)
+    assert ei.value.code == "invalid_args"
+
+
+async def test_get_network_request_renames_to_snake_case_and_is_refused_while_paused(tmp_path):
+    db = await _make_db(tmp_path)
+    reg = Registry()
+    cs, ws = _put_conn(reg, "main")
+    app = _app(db, reg)
+    raw = {"id": "r1", "method": "POST", "url": "https://x/b", "redirects": ["http://x/a"],
+           "type": "XHR", "status": 200, "mime": "application/json", "size": 9, "failed": None,
+           "ts": 2.0, "requestHeaders": {"A": "1"}, "postData": "q=1",
+           "responseHeaders": {"B": "2"}}
+    out, f = await _run_with_response(
+        lambda: tools.get_network_request(app, instance="main", tab_id=7, request_id="r1",
+                                          max_bytes=100),
+        cs, ws, {"request": raw, "body": "{\"a", "truncated": True, "totalBytes": 900},
+    )
+    assert f["command"] == protocol.CMD_GET_NETWORK_REQUEST
+    assert f["params"] == {"tabId": 7, "requestId": "r1", "maxBytes": 100}
+    assert out == {
+        "ok": True,
+        "request": {"id": "r1", "method": "POST", "url": "https://x/b",
+                    "redirects": ["http://x/a"], "type": "XHR", "status": 200,
+                    "mime": "application/json", "size": 9, "failed": None, "ts": 2.0,
+                    "request_headers": {"A": "1"}, "post_data": "q=1",
+                    "response_headers": {"B": "2"}},
+        "body": "{\"a", "truncated": True, "total_bytes": 900,
+    }
+    gone, _ = await _run_with_response(
+        lambda: tools.get_network_request(app, instance="main", tab_id=7, request_id="r1"),
+        cs, ws, {"request": raw, "body": None, "reason": "No resource"},
+    )
+    assert gone["body"] is None and gone["reason"] == "No resource"
+    await db.write(lambda c: pause_ops.stop(c, now=tools._now_ms()))
+    sent = len(ws.sent)
+    with pytest.raises(tools.ToolError) as ei:
+        await tools.get_network_request(app, instance="main", tab_id=7, request_id="r1")
+    assert ei.value.code == "stopped"
+    assert len(ws.sent) == sent
+
+
+async def test_set_viewport_set_is_pause_gated_and_clear_is_not(tmp_path):
+    db = await _make_db(tmp_path)
+    reg = Registry()
+    cs, ws = _put_conn(reg, "main")
+    app = _app(db, reg)
+    out, f = await _run_with_response(
+        lambda: tools.set_viewport(app, instance="main", tab_id=7, width=390, height=844,
+                                   device_scale_factor=3, mobile=True),
+        cs, ws, {"width": 390, "height": 844, "deviceScaleFactor": 3, "mobile": True},
+    )
+    assert f["command"] == protocol.CMD_SET_VIEWPORT
+    assert f["params"] == {"tabId": 7, "width": 390, "height": 844, "deviceScaleFactor": 3,
+                           "mobile": True}
+    assert out == {"ok": True, "width": 390, "height": 844, "device_scale_factor": 3,
+                   "mobile": True}
+    await db.write(lambda c: pause_ops.stop(c, now=tools._now_ms()))
+    sent = len(ws.sent)
+    with pytest.raises(tools.ToolError) as ei:
+        await tools.set_viewport(app, instance="main", tab_id=7, width=390)
+    assert ei.value.code == "stopped"
+    assert len(ws.sent) == sent
+    # Neither dimension = teardown: it still runs under the stop, with no metrics in the frame.
+    cleared, f = await _run_with_response(
+        lambda: tools.set_viewport(app, instance="main", tab_id=7), cs, ws, {"cleared": True},
+    )
+    assert f["params"] == {"tabId": 7}
+    assert cleared == {"ok": True, "cleared": True}
+
+
+async def test_start_trace_sends_the_audit_marker_and_is_refused_while_paused(tmp_path):
+    db = await _make_db(tmp_path)
+    reg = Registry()
+    cs, ws = _put_conn(reg, "main")
+    app = _app(db, reg)
+    out, f = await _run_with_response(
+        lambda: tools.start_trace(app, instance="main", tab_id=7), cs, ws, {"ok": True},
+    )
+    assert f["command"] == protocol.CMD_START_TRACE
+    assert f["params"] == {"tabId": 7, "code": "[trace:start]"}
+    assert out == {"ok": True}
+    await db.write(lambda c: pause_ops.stop(c, now=tools._now_ms()))
+    sent = len(ws.sent)
+    with pytest.raises(tools.ToolError) as ei:
+        await tools.start_trace(app, instance="main", tab_id=7)
+    assert ei.value.code == "stopped"
+    assert len(ws.sent) == sent
+
+
+async def test_stop_trace_runs_while_paused_with_the_ceiling_as_its_default_deadline(tmp_path):
+    app, cs, ws = await _paused_app(tmp_path)
+    out, f = await _run_with_response(
+        lambda: tools.stop_trace(app, instance="main", tab_id=7),
+        cs, ws, {"path": "/d/t.json", "bytes": 1234},
+    )
+    assert f["command"] == protocol.CMD_STOP_TRACE
+    assert f["params"] == {"tabId": 7, "timeoutMs": app.state.settings.execute_js_max_timeout_ms}
+    assert out == {"ok": True, "path": "/d/t.json", "bytes": 1234}
 
 
 # --- move_tab (§6/§9) --------------------------------------------------------

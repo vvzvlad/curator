@@ -222,6 +222,9 @@ def test_command_verbs_mirror_the_extension_exactly():
         # download_file: fetch a url through the browser (chrome.downloads) in the instance's
         # session — url is DATA, pause-gated, no checkbox/audit (like navigate_tab).
         "download_file",
+        # The HTTP half of the network capture, viewport emulation and the performance trace.
+        "list_network_requests", "get_network_request", "set_viewport",
+        "start_trace", "stop_trace",
     }
 
 

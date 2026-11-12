@@ -479,9 +479,10 @@ def build_mcp(app_ref) -> MCPServer:
         COSTS, versus execute_js: it briefly attaches the debugger, so the browser shows the
         «идёт отладка …» / "… is being debugged" banner for the duration and the attach is
         detectable by anti-bot scripts — so prefer plain ``execute_js`` and fall back here only
-        on a CSP block. ``js_disabled`` if the checkbox is off; ``debugger_attach`` if the tab is
-        already held by focus emulation, a ws capture, a screenshot or another
-        execute_js_debugger. There is NO ``world`` and NO ``await_promise``: the code always runs
+        on a CSP block. ``js_disabled`` if the checkbox is off; ``debugger_attach`` if DevTools or
+        another foreign client holds the tab. On a tab whose debugger session focus emulation, a
+        capture, a viewport or a trace already holds, it runs on that session and leaves it
+        attached. There is NO ``world`` and NO ``await_promise``: the code always runs
         in the page's default (MAIN) context with REPL semantics (as in the DevTools console) —
         top-level ``await`` works and the last expression's value is returned, but a bare top-level
         ``return`` is a SyntaxError, so use an expression, not ``return``.
@@ -534,8 +535,10 @@ def build_mcp(app_ref) -> MCPServer:
         Page.captureScreenshot, which needs the SINGLE JS & Debugger checkbox (``allow_execute_js``
         in list_instances) and answers ``js_disabled`` when it is off; the attach is TRANSIENT
         (attach — capture — detach), but for that instant the «идёт отладка» bar shows and the
-        debugger is anti-bot detectable, so prefer shooting the tab while it is active. One debugger
-        client per tab: a tab held by focus emulation or a ws capture answers ``debugger_attach``.
+        debugger is anti-bot detectable, so prefer shooting the tab while it is active. A tab whose
+        debugger session focus emulation, a capture, a viewport or a trace holds is shot on that
+        session even when active — after ``set_viewport`` the image is the emulated viewport.
+        ``debugger_attach`` means DevTools or another foreign client holds the tab.
 
         ``format`` is ``webp`` (default, smallest), ``jpeg`` or ``png``; ``quality`` is 0..100
         (webp/jpeg only). The base64 image is capped at ``max_bytes`` (default ~1.5 MB): a frame
@@ -739,18 +742,19 @@ def build_mcp(app_ref) -> MCPServer:
         10 to 39 chats on enable alone, and ``scroll_until`` with ``focus`` off then reached
         1316). This, not ``scroll_until(focus=true)``, is the first answer to a background feed
         that will not load. The emulation HOLDS ONLY WHILE the debugger is attached, so
-        ``enabled=true`` attaches the debugger and keeps it attached, and ``enabled=false``
-        turns it off and detaches. While it is on, the browser shows its «идёт отладка» bar
+        ``enabled=true`` attaches the debugger (or joins its session) and keeps it attached,
+        and ``enabled=false`` turns the emulation off. While it is on, the browser shows its «идёт отладка» bar
         (and the attached state is detectable by anti-bot systems — the cost of the debugger
         path).
 
         Gated by the SINGLE JS & Debugger checkbox (``allow_execute_js`` in list_instances),
         exactly like execute_js — but it runs no arbitrary code and writes no js_audit row
-        (it only fakes focus). A tab with DevTools open, or already held by another debugger
-        client, cannot be attached and answers ``debugger_attach`` (one debugger client per
-        tab). MUTUALLY EXCLUSIVE with ws capture in BOTH directions: ``enabled=true`` on a tab
-        under an active start_ws_capture answers ``debugger_attach``, and ``enabled=false`` never
-        detaches a live capture. Refused while paused."""
+        (it only fakes focus). A tab with DevTools open, or held by a foreign debugger client,
+        cannot be attached and answers ``debugger_attach``. The curator's own debugger verbs SHARE
+        one session per tab: focus emulation runs alongside a capture, a viewport or a trace, and
+        ``enabled=false`` ends only the emulation — the debugger detaches when the last of them
+        is stopped. The enable is refused while paused; ``enabled=false`` is teardown and runs
+        under a stop and with the checkbox off."""
         return await _guarded(tools.set_focus_emulation(
             _host(), instance=instance, tab_id=tab_id, enabled=enabled,
             auth_ctx=current_mcp_session(), expected_session=expected_session,
@@ -760,17 +764,19 @@ def build_mcp(app_ref) -> MCPServer:
     @mcp.tool()
     async def start_ws_capture(instance: str, tab_id: int,
                                expected_session: str | None = None) -> dict:
-        """Start capturing a tab's WebSocket frames via chrome.debugger; answers ``{ok}``.
+        """Start capturing a tab's network traffic via chrome.debugger; answers ``{ok}``.
 
-        The first DATA-BEARING verb down the CDP path: it opens a read channel onto the tab's WS
-        traffic (a messenger's live conversation) for ``read_ws_frames`` to drain. Gated by the
-        SINGLE JS & Debugger checkbox (``allow_execute_js`` in list_instances) EXACTLY like
-        execute_js, and — unlike set_focus_emulation — it writes a js_audit row before the send
-        (the durable trace of WHO opened the channel, WHEN and on which tab). Refused while paused.
+        The first DATA-BEARING verb down the CDP path: it opens a read channel onto the tab's
+        traffic from now on — WebSocket frames (a messenger's live conversation) for
+        ``read_ws_frames`` to drain, and HTTP requests for ``list_network_requests`` /
+        ``get_network_request``. Gated by the SINGLE JS & Debugger checkbox (``allow_execute_js``
+        in list_instances) EXACTLY like execute_js, and — unlike set_focus_emulation — it writes a
+        js_audit row before the send (the durable trace of WHO opened the channel, WHEN and on
+        which tab). Refused while paused.
 
-        MUTUALLY EXCLUSIVE with set_focus_emulation on the same tab — one debugger client per tab —
-        so a tab already under focus emulation or an active capture answers ``debugger_attach``. The
-        exclusion is SYMMETRIC: set_focus_emulation likewise refuses a tab this capture holds.
+        Shares the tab's debugger session with set_focus_emulation, set_viewport and start_trace.
+        A second start on a capturing tab answers ``precondition_failed`` (already running);
+        ``debugger_attach`` means DevTools or another foreign client holds the tab.
         ANTI-BOT COST: ``Network.enable`` is detectable and the «идёт отладка» bar shows for the
         WHOLE time the capture stays open, not just an instant — the exposure window is the entire
         read session, so stop it when done."""
@@ -807,16 +813,130 @@ def build_mcp(app_ref) -> MCPServer:
     @mcp.tool()
     async def stop_ws_capture(instance: str, tab_id: int,
                               expected_session: str | None = None) -> dict:
-        """Stop a tab's WS capture — best-effort ``Network.disable`` + detach; answers ``{ok}``.
+        """Stop a tab's network capture — best-effort ``Network.disable`` + release; answers ``{ok}``.
 
-        Pure IDEMPOTENT teardown: disables the Network domain, detaches the debugger, drops the
-        buffer. A tab with no active capture is an idempotent ``{ok: true}``. NOT gated by the
-        checkbox and NOT refused while paused — teardown must always be able to run so the «идёт
-        отладка» bar and the anti-bot exposure can always be ended. The buffer lives in the MV3
-        worker, so a worker death loses the capture on its own and a later stop is the no-op."""
+        Pure IDEMPOTENT teardown: disables the Network domain, drops the buffers (WS frames and
+        HTTP requests) and releases the debugger, which detaches unless focus emulation, a viewport
+        or a trace still holds the tab. A tab with no active capture is an idempotent
+        ``{ok: true}``. NOT gated by the checkbox and NOT refused while paused — teardown must
+        always be able to run so the «идёт отладка» bar and the anti-bot exposure can always be
+        ended. The buffer lives in the MV3 worker, so a worker death loses the capture on its own
+        and a later stop is the no-op."""
         return await _guarded(tools.stop_ws_capture(
             _host(), instance=instance, tab_id=tab_id,
             auth_ctx=current_mcp_session(), expected_session=expected_session,
+        ))
+
+    @mcp.tool()
+    async def list_network_requests(instance: str, tab_id: int, url_contains: str | None = None,
+                                    max_bytes: int | None = None,
+                                    expected_session: str | None = None) -> dict:
+        """List the HTTP requests a running ``start_ws_capture`` recorded on a tab — ``{ok,
+        requests, total, omitted, dropped}``.
+
+        Only requests made AFTER the capture started are there. A NON-draining read of the
+        in-memory buffer (calling again returns the same rows plus newer ones): no js_audit row,
+        NOT refused while paused — it never reaches the page. Each row is ``{id, method, url, type,
+        status, mime, size, failed, ts}`` without headers, a long url cut; pass ``id`` to
+        ``get_network_request`` for headers and body. ``url_contains`` keeps rows whose url
+        contains it (case-insensitive). The NEWEST matching rows that fit ``max_bytes`` (default
+        40000) come back oldest-first; ``total`` counts every match, ``omitted`` those left out by
+        the budget, ``dropped`` the oldest requests the buffer evicted. No capture on the tab is
+        ``precondition_failed``."""
+        return await _guarded(tools.list_network_requests(
+            _host(), instance=instance, tab_id=tab_id, url_contains=url_contains,
+            max_bytes=max_bytes, auth_ctx=current_mcp_session(),
+            expected_session=expected_session,
+        ))
+
+    @mcp.tool()
+    async def get_network_request(instance: str, tab_id: int, request_id: str,
+                                  max_bytes: int | None = None,
+                                  expected_session: str | None = None) -> dict:
+        """One request from a running capture, in full — ``{ok, request, body, …}``.
+
+        ``request`` adds ``redirects`` (the urls before the final one), ``request_headers``,
+        ``post_data`` and ``response_headers`` to the list row. ``body`` is the response text cut
+        at ``max_bytes`` (default 40000; then ``truncated`` + ``total_bytes``), ``{binary, size}``
+        for a binary body, or ``None`` with ``reason`` when the browser no longer has it. The body
+        and headers carry the user's data (tokens, cookies, personal data) into your context AND
+        the session transcript — fetch only what you need. Reaches the browser, so refused while
+        paused; no js_audit row (the capture was audited when it started). No capture, or an id
+        the capture does not hold, is ``precondition_failed``."""
+        return await _guarded(tools.get_network_request(
+            _host(), instance=instance, tab_id=tab_id, request_id=request_id,
+            max_bytes=max_bytes, auth_ctx=current_mcp_session(),
+            expected_session=expected_session,
+        ))
+
+    # --- viewport and performance trace (§12) -------------------------------
+    @mcp.tool()
+    async def set_viewport(instance: str, tab_id: int, width: int | None = None,
+                           height: int | None = None, device_scale_factor: float | None = None,
+                           mobile: bool = False,
+                           expected_session: str | None = None) -> dict:
+        """Emulate a screen size on a tab via chrome.debugger, without resizing the window.
+
+        With ``width`` and/or ``height`` (CSS px): the page lays out as on that screen until
+        cleared — answers ``{ok, width, height, device_scale_factor, mobile}``; an omitted value is
+        0, meaning "keep the real one". ``mobile`` emulates a mobile device (meta viewport,
+        overlay scrollbars). A repeat call replaces the override. ``screenshot`` of the tab then
+        shows the emulated viewport. Gated by the JS & Debugger checkbox, no js_audit row, refused
+        while paused. While it is on, the «идёт отладка» bar shows and the debugger is detectable
+        by anti-bot scripts — clear it when done.
+
+        With neither ``width`` nor ``height``: clears the override and releases the debugger —
+        ``{ok, cleared}``; idempotent, NOT gated by the checkbox and NOT refused while paused. Shares
+        the tab's debugger session with focus emulation, capture and trace; ``debugger_attach``
+        means DevTools or another foreign client holds the tab."""
+        return await _guarded(tools.set_viewport(
+            _host(), instance=instance, tab_id=tab_id, width=width, height=height,
+            device_scale_factor=device_scale_factor, mobile=mobile,
+            auth_ctx=current_mcp_session(), expected_session=expected_session,
+        ))
+
+    @mcp.tool()
+    async def start_trace(instance: str, tab_id: int,
+                          expected_session: str | None = None) -> dict:
+        """Start recording a performance trace of a tab; answers ``{ok}``. Stop with ``stop_trace``.
+
+        Records what the DevTools Performance panel records (the categories chrome-devtools-mcp's
+        performance_start_trace uses: timeline, JS sampling, screenshots). Reload or drive the page
+        after starting to capture a load or an interaction. DATA-BEARING (URLs, scripts,
+        screenshots of the page), so gated EXACTLY like start_ws_capture: the JS & Debugger
+        checkbox and a js_audit row before the send. Refused while paused. A second start on a
+        tracing tab, or a trace the browser refuses, is
+        ``precondition_failed``; ``debugger_attach`` means DevTools or another foreign client holds
+        the tab. For a background tab, add ``set_focus_emulation(enabled=true)`` — it shares the
+        session — or the throttled timers distort the trace. ANTI-BOT COST: the «идёт отладка» bar
+        shows and the debugger is detectable for the WHOLE recording — stop it promptly."""
+        return await _guarded(tools.start_trace(
+            _host(), instance=instance, tab_id=tab_id,
+            auth_ctx=current_mcp_session(), expected_session=expected_session,
+        ))
+
+    @mcp.tool()
+    async def stop_trace(instance: str, tab_id: int,
+                         timeout_ms: int | None = None,
+                         expected_session: str | None = None) -> dict:
+        """Stop a tab's trace and save it as a JSON file; answers ``{ok, path, bytes}``.
+
+        The file lands in the browser's download directory via chrome.downloads (the server runs
+        remotely and cannot write the laptop's disk) — open it in the DevTools Performance panel
+        («Load profile»), or move it into the project. The extension adds a synthesized
+        TracingStartedInBrowser (``args.synthesized``) that a chrome.debugger trace lacks, so
+        DevTools reads the file as a page trace: main frame, navigations, Insights. The file is
+        named ``trace-<tab_id>-<ms>.json``; ``path`` is where it landed. ``timeout_ms`` bounds the
+        wait for the trace and the download, clamped to EXECUTE_JS_MAX_TIMEOUT_MS and defaulting
+        to it.
+        Teardown: NOT gated by the checkbox and NOT refused while paused; it releases the debugger
+        (detached unless focus emulation, a capture or a viewport still holds the tab). No trace
+        on the tab — never started, or the debugger detached mid-trace — is
+        ``precondition_failed``."""
+        return await _guarded(tools.stop_trace(
+            _host(), instance=instance, tab_id=tab_id,
+            timeout_ms=timeout_ms, auth_ctx=current_mcp_session(),
+            expected_session=expected_session,
         ))
 
     # --- exemptions: the agent's «не трогать» lease (§10/§11) ----------------

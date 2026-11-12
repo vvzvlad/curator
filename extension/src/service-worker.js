@@ -117,19 +117,21 @@ chrome.tabs.onRemoved.addListener((tabId) => {
 });
 
 // --- chrome.debugger detach cleanup (§12, set_focus_emulation) --------------
-// Registered ONCE here so the module-level attached-tabs set in commands.js stays honest
-// when the debugger detaches for a reason outside the verb — the human closed the tab
-// (`target_closed`) or opened DevTools on it (`canceled_by_user`). Without it a stale entry
-// would make a later enable skip its attach and the sendCommand throw. `onDetach` is optional
+// Registered ONCE here so the per-tab debugger sessions in commands.js stay honest when the
+// debugger detaches for a reason outside the verbs — the human closed the tab (`target_closed`)
+// or opened DevTools on it (`canceled_by_user`). The handler drops the session and every
+// feature's state on the tab; without it a stale session would make a later verb skip its
+// attach and the sendCommand throw. `onDetach` is optional
 // in some builds/tests, so guard the registration.
 if (chrome.debugger && chrome.debugger.onDetach) {
   chrome.debugger.onDetach.addListener((source, _reason) => handleDebuggerDetach(source));
 }
 
 // --- chrome.debugger event sink (§12, wave 21: WebSocket-frame capture) ------
-// Registered ONCE here so the `Network.*` events an active capture relies on reach the buffer
-// in commands.js. Only tabs with a live capture record are serviced; every other event is
-// ignored inside the handler. `onEvent` is optional in some builds/tests, so guard it like
+// Registered ONCE here so the `Network.*` events an active capture relies on reach its buffer
+// in commands.js, and `Tracing.tracingComplete` reaches a stop_trace waiting for it. Only tabs
+// with a live capture record or a running trace are serviced; every other event is ignored
+// inside the handler. `onEvent` is optional in some builds/tests, so guard it like
 // onDetach above.
 if (chrome.debugger && chrome.debugger.onEvent) {
   chrome.debugger.onEvent.addListener((source, method, params) =>

@@ -28,16 +28,17 @@ from src.db.audit import insert_js_audit, update_js_audit_outcome
 from src.db.queries import instance_status
 from src.ext import protocol
 
-# The ALLOWLIST of verbs that MUST write a ``js_audit`` row before the send (§12): the two
-# arbitrary-code verbs plus the data-bearing WebSocket-capture opener. See the GUARDRAIL comment
-# in :func:`send_command` for the rule a future data-bearing CDP verb has to follow. Named once,
-# used at both the db-None fail-closed check and the audit-before-send branch, so the two can
-# never drift apart.
+# The ALLOWLIST of verbs that MUST write a ``js_audit`` row before the send (§12): the
+# arbitrary-code verbs plus the data-bearing channel openers (network capture, performance
+# trace). See the GUARDRAIL comment in :func:`send_command` for the rule a future data-bearing
+# CDP verb has to follow. Named once, used at both the db-None fail-closed check and the
+# audit-before-send branch, so the two can never drift apart.
 _AUDITED_COMMANDS = (
     protocol.CMD_EXECUTE_JS,
     protocol.CMD_EXECUTE_JS_DEBUGGER,
     protocol.CMD_START_JS,
     protocol.CMD_START_WS_CAPTURE,
+    protocol.CMD_START_TRACE,
 )
 
 
@@ -132,8 +133,8 @@ async def send_command(
     ``session_id`` is ``null`` — no clean hello yet — echoes back as ``None`` and is
     thus fail-open until it has a real session.)
 
-    For an audited verb (``_AUDITED_COMMANDS`` — the arbitrary-code pair plus the
-    data-bearing ``start_ws_capture``) a ``js_audit`` row is written BEFORE the send (so
+    For an audited verb (``_AUDITED_COMMANDS`` — the arbitrary-code verbs plus the
+    data-bearing ``start_ws_capture`` and ``start_trace``) a ``js_audit`` row is written BEFORE the send (so
     rejected and timed-out calls are also recorded, §12) and its ``outcome`` is updated
     once known.
     """
@@ -176,19 +177,22 @@ async def send_command(
     # GUARDRAIL — the ``_AUDITED_COMMANDS`` tuple below (used at BOTH the db-None fail-closed
     # check and the audit-before-send check) is the ALLOWLIST of verbs that carry arbitrary code
     # OR ship page data out, and therefore MUST write a ``js_audit`` row before the send:
-    # ``execute_js`` / ``execute_js_debugger`` / ``start_js`` (arbitrary caller code)
-    # and ``start_ws_capture`` (data-bearing — it opens a durable read channel onto a tab's
-    # WebSocket traffic, i.e. a messenger's conversation). ``execute_js_debugger`` is the CSP-bypass
-    # twin of ``execute_js`` — it runs the SAME arbitrary code via a chrome.debugger Runtime.evaluate
-    # instead of an injected eval, so it is audited identically. ``start_ws_capture`` has no caller
-    # code of its own, so its audit row carries a synthetic ``code`` marker (``[ws_capture:start]``)
-    # that the MCP layer supplies — what the row fixes is WHO opened the channel, WHEN and on WHICH
-    # tab.
+    # ``execute_js`` / ``execute_js_debugger`` / ``start_js`` (arbitrary caller code),
+    # ``start_ws_capture`` (data-bearing — it opens a durable read channel onto a tab's
+    # WebSocket and HTTP traffic, i.e. a messenger's conversation) and ``start_trace`` (data-bearing
+    # — the trace carries the page's URLs, script names and screenshots). ``execute_js_debugger`` is
+    # the CSP-bypass twin of ``execute_js`` — it runs the SAME arbitrary code via a chrome.debugger
+    # Runtime.evaluate instead of an injected eval, so it is audited identically. The two channel
+    # openers have no caller code of their own, so their audit row carries a synthetic ``code``
+    # marker (``[ws_capture:start]`` / ``[trace:start]``) that the MCP layer supplies — what the row
+    # fixes is WHO opened the channel, WHEN and on WHICH tab.
     #
-    # Fixed-function / benign verbs (set_focus_emulation, get_text, wait_for, read_ws_frames,
-    # stop_ws_capture, screenshot, …) are outside it ON PURPOSE — they reconstruct no code and open
-    # no new data channel (read_ws_frames only drains a buffer start_ws_capture already authorised;
-    # stop tears it down; screenshot is a ONE-SHOT read — it ships the SAME page's bytes get_text
+    # Fixed-function / benign verbs (set_focus_emulation, set_viewport, get_text, wait_for,
+    # read_ws_frames, list/get_network_request, stop_ws_capture, stop_trace, screenshot, …) are
+    # outside it ON PURPOSE — they reconstruct no code and open no new data channel (read_ws_frames
+    # and the network-request readers only read a buffer start_ws_capture already authorised;
+    # stop_trace collects what start_trace authorised; the stops tear down; screenshot is a ONE-SHOT
+    # read — it ships the SAME page's bytes get_text
     # already ships as text, so it is treated as an ordinary read, DELIBERATELY unaudited). BUT any
     # FUTURE verb that opens a DURABLE or NEW data channel on this same ``send_command`` path —
     # further network capture, a streaming DOM/page feed — MUST be added here (or given its own

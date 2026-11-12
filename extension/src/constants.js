@@ -200,15 +200,16 @@ export const CMD_POLL_JOB = "poll_job";
 // checkbox (ALLOW_EXECUTE_JS_KEY) at the edge. It carries NO arbitrary code and writes NO
 // js_audit row — focus emulation exfiltrates nothing, it only fakes focus.
 export const CMD_SET_FOCUS_EMULATION = "set_focus_emulation";
-// WebSocket-frame capture (§12) — a data-bearing verb down the chrome.debugger path. `start_ws_capture` attaches the debugger and turns on `Network.*`
-// event delivery so the extension buffers a tab's WS frames; `read_ws_frames` drains that
-// buffer to the agent; `stop_ws_capture` disables the domain and detaches. Because the
-// frames carry PAGE DATA out (a messenger's conversation — phones, sums, addresses), start
+// Network capture (§12) — a data-bearing verb down the chrome.debugger path. `start_ws_capture`
+// joins the tab's shared debugger session and turns on `Network.*` event delivery so the
+// extension buffers a tab's WS frames AND its HTTP requests; `read_ws_frames` drains the frames
+// to the agent; `stop_ws_capture` disables the domain and releases the session. Because the
+// capture carries PAGE DATA out (a messenger's conversation — phones, sums, addresses), start
 // is gated by the SAME single JS & Debugger checkbox as execute_js AND writes a js_audit
 // row (unlike set_focus_emulation, which fakes focus and exfiltrates nothing). read is a
 // FIXED, draining read of the already-authorised buffer (no second audit) but is size-capped
-// for privacy; stop is pure idempotent teardown. One debugger client per tab — a tab held by
-// focus emulation OR an active capture refuses a second `start_ws_capture` (`debugger_attach`).
+// for privacy; stop is pure idempotent teardown. A second `start_ws_capture` on a capturing tab
+// is `precondition_failed`; focus emulation, viewport and trace share the session with it.
 export const CMD_START_WS_CAPTURE = "start_ws_capture";
 export const CMD_READ_WS_FRAMES = "read_ws_frames";
 export const CMD_STOP_WS_CAPTURE = "stop_ws_capture";
@@ -221,12 +222,30 @@ export const CMD_WAKE_TAB = "wake_tab";
 // Capture a tab's pixels — an ORDINARY read verb, the picture twin of get_text (get_text reads
 // the same page as text, uncropped and unaudited). HYBRID by the target's focus: an ACTIVE tab is
 // snapped cheaply with `chrome.tabs.captureVisibleTab` (no debugger, no js_audit row, no OS focus
-// taken); a BACKGROUND tab needs the chrome.debugger `Page.captureScreenshot` path (a TRANSIENT
-// attach — capture — detach, never held), which rides the SAME single JS & Debugger checkbox as
-// execute_js. `selector` is OPTIONAL: absent, the whole visible frame; present, a crop to the
+// taken); a BACKGROUND tab — or any tab that already has a debugger session (an emulated viewport
+// shows only there) — goes through chrome.debugger `Page.captureScreenshot` (a TRANSIENT owner of
+// the tab's shared session: it attaches only when no session exists and never holds it), which
+// rides the SAME single JS & Debugger checkbox as execute_js. `selector` is OPTIONAL: absent, the whole visible frame; present, a crop to the
 // element's bounding box (cheap path via OffscreenCanvas, debugger path via a native CDP clip). It
 // is a one-shot READ like get_text, so it is NOT on the audit allowlist and writes NO js_audit row.
 export const CMD_SCREENSHOT = "screenshot";
+// The HTTP half of the capture start_ws_capture opens (§12): the same `Network.*` delivery also
+// records the tab's requests. `list_network_requests` is a NON-draining read of that in-memory
+// buffer (rows without headers, newest that fit maxBytes); `get_network_request` returns one full
+// record plus its response body, fetched with `Network.getResponseBody` on the live session. Neither
+// writes a js_audit row — the channel was audited once, at start_ws_capture.
+export const CMD_LIST_NETWORK_REQUESTS = "list_network_requests";
+export const CMD_GET_NETWORK_REQUEST = "get_network_request";
+// Emulate a viewport size on a tab via `Emulation.setDeviceMetricsOverride` (§12), held on the
+// tab's shared debugger session; width and height both absent clear the override and release it.
+// Same JS & Debugger checkbox as set_focus_emulation, no arbitrary code, no js_audit row.
+export const CMD_SET_VIEWPORT = "set_viewport";
+// Performance trace (§12). `start_trace` runs `Tracing.start` on the tab's shared debugger session
+// and is DATA-BEARING (the trace carries the page's URLs, script names and screenshots), so the
+// service audits it like start_ws_capture. `stop_trace` ends it, reads the trace stream and saves
+// the JSON into the browser's download dir via chrome.downloads, answering the on-disk path.
+export const CMD_START_TRACE = "start_trace";
+export const CMD_STOP_TRACE = "stop_trace";
 
 // How often `wait_for` (and navigate_tab's waitUntil) re-tests its condition. 250 ms is
 // the usual "fast enough to feel instant, cheap enough to run for 30 s" compromise: at
@@ -282,10 +301,10 @@ export const ERR_BUSY_DRAGGING = "busy_dragging";
 // inside its own window" apart from every other precondition, and act on it
 // without parsing a message string.
 export const ERR_PINNED_CROSS_WINDOW = "pinned_cross_window";
-// set_focus_emulation could not attach the debugger to the target tab (§12): DevTools is
-// open on it, or another debugger client is already attached — a tab takes ONE debugger
-// client. Its own code so the agent can tell "unattachable tab" from every other
-// precondition without parsing a message string.
+// A debugger verb could not attach the debugger to the target tab (§12): DevTools is open on
+// it, or a client other than this extension is already attached — a tab takes ONE debugger
+// client, which this extension's own features share. Its own code so the agent can tell
+// "unattachable tab" from every other precondition without parsing a message string.
 export const ERR_DEBUGGER_ATTACH = "debugger_attach";
 // There is deliberately NO extension-side `timeout` code. A waiting verb that reaches its
 // deadline answers `ok:true` with `{matched:false, elapsedMs}` — a definite negative from a

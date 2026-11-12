@@ -48,6 +48,11 @@ import {
   CMD_STOP_WS_CAPTURE,
   CMD_WAKE_TAB,
   CMD_SCREENSHOT,
+  CMD_LIST_NETWORK_REQUESTS,
+  CMD_GET_NETWORK_REQUEST,
+  CMD_SET_VIEWPORT,
+  CMD_START_TRACE,
+  CMD_STOP_TRACE,
   ERR_STALE_SESSION,
   ERR_PRECONDITION_FAILED,
   ERR_NO_SUCH_TAB,
@@ -426,7 +431,10 @@ export function matchInWorld(selector, textContains) {
 //
 // Returns the element's bounding box in CSS pixels (`getBoundingClientRect`) plus the tab's
 // `devicePixelRatio`, so the caller can turn CSS-px coordinates into DEVICE-px ones when it crops
-// the captured frame (captureVisibleTab returns device pixels; the CDP clip takes CSS pixels). A
+// the captured frame (captureVisibleTab returns device pixels; the CDP clip takes CSS pixels).
+// The box is viewport-relative; `pageLeft`/`pageTop` (the visual viewport's page offset) are what
+// the debugger path adds, because the CDP clip is document-relative — puppeteer's
+// ElementHandle.screenshot does the same. A
 // malformed selector comes back as a `{badSelector, message}` VALUE and a selector that matched
 // nothing as `{found:false}` — never a throw, same reason as readTextInWorld: a thrown injection
 // is indistinguishable from a torn-down frame.
@@ -442,6 +450,7 @@ export function rectInWorld(selector) {
   }
   if (!el) return { found: false };
   const r = el.getBoundingClientRect();
+  const vv = window.visualViewport;
   return {
     found: true,
     x: r.x,
@@ -449,6 +458,8 @@ export function rectInWorld(selector) {
     width: r.width,
     height: r.height,
     devicePixelRatio: window.devicePixelRatio || 1,
+    pageLeft: vv ? vv.pageLeft : window.scrollX,
+    pageTop: vv ? vv.pageTop : window.scrollY,
   };
 }
 
@@ -713,6 +724,21 @@ export async function dispatchCommand(frame, ctx = {}) {
         return await readWsFrames(params);
       case CMD_STOP_WS_CAPTURE:
         return await stopWsCapture(params);
+      // The HTTP requests the same capture records (§12): list is a non-draining read of the
+      // buffer; get adds one response body over the live session. No audit (start was audited).
+      case CMD_LIST_NETWORK_REQUESTS:
+        return listNetworkRequests(params);
+      case CMD_GET_NETWORK_REQUEST:
+        return await getNetworkRequest(params);
+      // Viewport emulation (§12): the same checkbox as set_focus_emulation, no audit.
+      case CMD_SET_VIEWPORT:
+        return await setViewport(params);
+      // Performance trace (§12): start is data-bearing (audited service-side); stop saves the
+      // trace through chrome.downloads and waits on the injectable `sleep` like download_file.
+      case CMD_START_TRACE:
+        return await startTrace(params);
+      case CMD_STOP_TRACE:
+        return await stopTrace(params, nowFn, sleep);
       // Wake a discarded tab: a reload re-materialises it and we wait for load.
       // A FIXED action (like navigate_tab) — no execute_js checkbox, no js_audit row.
       case CMD_WAKE_TAB:
@@ -1150,7 +1176,23 @@ async function downloadFile(params, nowFn, sleep) {
     options.filename = params.filename;
   }
   const downloadId = await chrome.downloads.download(options);
+  const done = await finishDownload(downloadId, params.timeoutMs, sleep);
+  if (done.failure) return done.failure;
+  const rec = done.rec;
+  return ok({
+    path: rec.filename,
+    bytes: rec.fileSize || rec.totalBytes,
+    mime: rec.mime,
+    finalUrl: rec.finalUrl,
+    state: rec.state,
+  });
+}
 
+// Wait for an already-started download to end and read its record — the event-driven wait
+// download_file and stop_trace share. Answers `{rec}` for a completed download with an on-disk
+// path, or `{failure}` (a ready `fail(...)` outcome) for a deadline, an interruption or a
+// complete-without-path.
+async function finishDownload(downloadId, timeoutMs, sleep) {
   let onChanged;
   const terminal = await new Promise((resolve) => {
     let done = false;
@@ -1175,32 +1217,32 @@ async function downloadFile(params, nowFn, sleep) {
       else if (cur && cur.state === "interrupted") settle("interrupted");
     });
     // Deadline — do NOT cancel the download, just stop waiting and answer definitely.
-    sleep(params.timeoutMs).then(() => settle("timeout"));
+    sleep(timeoutMs).then(() => settle("timeout"));
   });
 
   if (terminal === "timeout") {
-    return fail(
-      ERR_PRECONDITION_FAILED,
-      `download did not complete within ${params.timeoutMs}ms (it may still be running in the browser)`,
-    );
+    return {
+      failure: fail(
+        ERR_PRECONDITION_FAILED,
+        `download did not complete within ${timeoutMs}ms (it may still be running in the browser)`,
+      ),
+    };
   }
   const found = await chrome.downloads.search({ id: downloadId });
   const rec = (found || [])[0] || {};
   if (terminal === "interrupted") {
-    return fail(ERR_PRECONDITION_FAILED, "download interrupted: " + (rec.error || "unknown"));
+    return {
+      failure: fail(ERR_PRECONDITION_FAILED, "download interrupted: " + (rec.error || "unknown")),
+    };
   }
   if (!rec.filename) {
     // "complete" with no on-disk path is not a success the agent can use (an empty search, or a
     // record the browser erased) — answer definitely rather than return ok without a path.
-    return fail(ERR_PRECONDITION_FAILED, "download reported complete but no file path");
+    return {
+      failure: fail(ERR_PRECONDITION_FAILED, "download reported complete but no file path"),
+    };
   }
-  return ok({
-    path: rec.filename,
-    bytes: rec.fileSize || rec.totalBytes,
-    mime: rec.mime,
-    finalUrl: rec.finalUrl,
-    state: rec.state,
-  });
+  return { rec };
 }
 
 // --- get_text / wait_for: FIXED-function observation (§12) -------------------
@@ -2388,61 +2430,100 @@ async function executeJs(params) {
   return ok({ results });
 }
 
-// --- chrome.debugger foundation + set_focus_emulation (§12) -------------------
+// --- chrome.debugger foundation: one shared session per tab (§12) -------------
 //
-// The tabs THIS extension currently holds a debugger attached to. Module-level, and
-// deliberately in-memory: the emulation set by `Emulation.setFocusEmulationEnabled` holds
-// ONLY while the debugger stays attached, so an enabled tab must stay attached, and this set
-// is how a second enable knows not to attach twice and how a disable knows there is
-// something to detach.
+// A tab takes ONE debugger client, and every debugger feature of this extension rides the SAME
+// one: tabId -> { owners: Set<string>, attaching: Promise|null }. `acquireDebugger` attaches only
+// when the tab has no session yet (concurrent acquirers await the same pending attach; a failed
+// attach fails all of them and removes the session); `releaseDebugger` detaches only when the
+// LAST owner leaves. So a background screenshot of a viewport-emulated tab, or a trace of a
+// background tab under focus emulation, run side by side instead of refusing each other.
 //
-// ⚠️ MV3 LIFETIME: the service worker can die and be resurrected, losing this in-memory set
-// (chrome.debugger drops the dead worker's attachments too). The emulation then lapses and
-// a fresh enable re-attaches cleanly.
-// TODO: move the set into chrome.storage.session so a resurrected worker can reconcile its
-// attachments.
-const debuggerAttachedTabs = new Set();
+// HELD owners keep the session across calls: "focus" (set_focus_emulation), "capture"
+// (start_ws_capture), "viewport" (set_viewport), "trace" (start_trace). TRANSIENT verbs
+// (background screenshot, execute_js_debugger) take a unique token from `transientOwner()` and
+// release it in a `finally`, piggybacking on a held session without detaching it. Each feature's
+// teardown undoes only its OWN CDP state and releases only its OWN owner.
+//
+// ⚠️ MV3 LIFETIME: deliberately in-memory. The service worker can die and be resurrected, losing
+// this map (chrome.debugger drops the dead worker's attachments too): every emulation lapses, the
+// capture and the trace are lost, and a fresh verb re-attaches cleanly.
+const debuggerSessions = new Map();
+let transientSeq = 0;
 
-// WebSocket-frame capture buffers (§12): tabId -> { url|null, frames: [], dropped,
-// bytes }. `frames` is a ring buffer of the tab's captured WS frames; `url` is the socket URL
-// learned from `Network.webSocketCreated`; `dropped` counts frames the ring evicted on
+function transientOwner() {
+  transientSeq += 1;
+  return `transient:${transientSeq}`;
+}
+
+// Join `owner` to the tab's debugger session, attaching first when there is none. Resolves true
+// once the session is attached and `owner` is in it, false when the attach failed (DevTools open on
+// the tab, or a foreign client holds it) or the session was dropped while it was being attached.
+async function acquireDebugger(tabId, owner) {
+  let session = debuggerSessions.get(tabId);
+  if (!session) {
+    const created = { owners: new Set(), attaching: null };
+    created.attaching = chrome.debugger.attach({ tabId }, DEBUGGER_PROTOCOL_VERSION).then(
+      () => {
+        created.attaching = null;
+      },
+      (e) => {
+        if (debuggerSessions.get(tabId) === created) debuggerSessions.delete(tabId);
+        throw e;
+      },
+    );
+    debuggerSessions.set(tabId, created);
+    session = created;
+  }
+  if (session.attaching) {
+    try {
+      await session.attaching;
+    } catch {
+      return false;
+    }
+  }
+  // onDetach may have dropped the session while the attach was in flight.
+  if (debuggerSessions.get(tabId) !== session) return false;
+  session.owners.add(owner);
+  return true;
+}
+
+// Leave the tab's session; the last owner out detaches. Releasing an owner that is not in the
+// session (already released, or the session was dropped by onDetach) is a no-op.
+async function releaseDebugger(tabId, owner) {
+  const session = debuggerSessions.get(tabId);
+  if (!session || !session.owners.delete(owner)) return;
+  if (session.owners.size > 0) return;
+  debuggerSessions.delete(tabId);
+  try {
+    await chrome.debugger.detach({ tabId });
+  } catch {
+    // Already gone (tab closed, DevTools took it) — nothing left to undo on the browser side.
+  }
+}
+
+function holdsDebugger(tabId, owner) {
+  const session = debuggerSessions.get(tabId);
+  return !!session && session.owners.has(owner);
+}
+
+// Network capture buffers (§12): tabId -> { url|null, frames: [], dropped, bytes, requests:
+// Map, requestsDropped }. `frames` is a ring buffer of the tab's captured WS frames; `url` is the
+// socket URL learned from `Network.webSocketCreated`; `dropped` counts frames the ring evicted on
 // overflow (surfaced to the agent, never a silent loss); `bytes` is the running weight of the
 // buffered text payloads, kept incrementally so the byte cap does not rescan on every frame.
-//
-// OWNERSHIP INVARIANT (§12): `debuggerAttachedTabs`, `wsCaptureTabs`, `screenshotTabs` and
-// `evalDebuggerTabs` are each the ownership marker of ONE feature — focus emulation, ws capture,
-// (transient) screenshot and (transient) execute_js_debugger respectively — and a tab lives in AT
-// MOST ONE of the FOUR at a time (one debugger client per tab). They are therefore MUTUALLY
-// EXCLUSIVE in EVERY direction: each start verb refuses with `debugger_attach` when ANY OTHER set
-// already holds the tab (each feature checks the three sets it does NOT own), and each feature only
-// ever attaches/detaches a tab of its OWN set — so none can pull the debugger out from under
-// another. `screenshotTabs` and `evalDebuggerTabs` are TRANSIENT: their verb attaches, runs ONE
-// command and detaches within a single call (neither HOLDS the debugger the way focus emulation
-// does), but for that window the tab is its own, so a concurrent focus/ws verb must refuse rather
-// than tear the in-flight session down. The cross-feature cleanup in `handleDebuggerDetach` and
-// `__resetDebuggerState` is the sole exception: a real detach event / a test reset clear ALL FOUR
-// sets, because they cannot know which feature owned the tab.
+// `requests` holds the tab's HTTP requests by CDP requestId in arrival order (a ring of
+// NET_MAX_REQUESTS, evictions counted in `requestsDropped`).
 //
 // Deliberately in-memory and lost on MV3 SW death (the debugger detaches implicitly then, too):
 // a resurrected worker starts with no capture and a fresh `start_ws_capture` re-attaches
 // cleanly. The buffer is never persisted — page data does not outlive the worker on disk.
 const wsCaptureTabs = new Map();
 
-// Transient ownership marker for an in-flight screenshot on a BACKGROUND tab (§6). screenshot
-// attaches the debugger, captures ONE frame and detaches within a single call — it never holds the
-// session — but while that call is in flight the tab is exclusively its own, so a concurrent
-// `set_focus_emulation` / `start_ws_capture` sees it HERE and refuses `debugger_attach` instead of
-// attaching a second client onto it or (worse) detaching it mid-capture. Its OWN set, per the
-// invariant above; cleared alongside the other two on a real detach / test reset.
-const screenshotTabs = new Set();
-
-// Transient ownership marker for an in-flight execute_js_debugger on a tab (§6). Like screenshot,
-// execute_js_debugger attaches the debugger, runs ONE `Runtime.evaluate` and detaches within a
-// single call — it never holds the session — but while that call is in flight the tab is
-// exclusively its own, so a concurrent set_focus_emulation / start_ws_capture / screenshot sees it
-// HERE and refuses `debugger_attach` instead of attaching a second client. Its OWN set, per the
-// invariant above; cleared alongside the other three on a real detach / test reset.
-const evalDebuggerTabs = new Set();
+// Running traces (§12): tabId -> { onComplete: fn|null, onDetach: fn|null }. `stop_trace` installs
+// both while it waits for `Tracing.tracingComplete`; `handleDebuggerEvent` calls the first with the
+// stream handle, `handleDebuggerDetach` the second.
+const traceTabs = new Map();
 
 // Ring-buffer ceilings for a single tab's capture. On overflow the OLDEST frame is evicted and
 // `dropped` is incremented — no silent truncation. WS_MAX_BUFFER_BYTES caps the summed weight
@@ -2451,6 +2532,12 @@ const evalDebuggerTabs = new Set();
 // budget is still held (and size-capped at read time) rather than dropped on arrival.
 const WS_MAX_FRAMES = 500;
 const WS_MAX_BUFFER_BYTES = 1_000_000;
+
+// Ring ceiling for a tab's recorded HTTP requests: past it the OLDEST request is evicted and
+// `requestsDropped` grows, like WS_MAX_FRAMES. A row of list_network_requests shows at most
+// NET_ROW_URL_MAX characters of the url.
+const NET_MAX_REQUESTS = 1000;
+const NET_ROW_URL_MAX = 300;
 
 // UTF-8 weight of a frame's stored payload: text frames weigh their bytes, binary frames weigh
 // nothing (their payload is not stored — only an {opcode, size} marker). One encoder instance,
@@ -2485,39 +2572,102 @@ function wsPushFrame(rec, frame) {
 const DEBUGGER_PROTOCOL_VERSION = "1.3";
 
 // chrome.debugger.onDetach cleanup (§12). Registered ONCE at SW init (service-worker.js).
-// The debugger detaches on its own for reasons outside this verb — the human closed the tab
-// (`target_closed`) or opened DevTools on it (`canceled_by_user`) — and if the tab is not
-// dropped from our set here, a later enable would skip the attach (thinking it is still
-// attached) and the sendCommand would throw, or a disable would try to detach a tab the
-// browser already released. Keep the set honest by mirroring every detach.
+// The debugger detaches on its own for reasons outside our verbs — the human closed the tab
+// (`target_closed`) or opened DevTools on it (`canceled_by_user`). The session is gone, and with
+// it every feature's state on the tab: the session record (else a later acquire would skip the
+// attach and the sendCommand would throw), the capture buffer (else it would HANG in worker memory
+// with no verb left that could end it), and a running trace (a stop waiting on it fails at once).
 export function handleDebuggerDetach(source) {
   if (source && typeof source.tabId === "number") {
-    debuggerAttachedTabs.delete(source.tabId);
-    // Also drop any WS-capture record for the tab (§12): the debugger is gone, so the
-    // `Network.*` events stop arriving and the buffer would otherwise HANG forever after the
-    // human closed the tab / opened DevTools — pinning page data in worker memory with no verb
-    // left that could ever detach it (stop_ws_capture would try to detach a tab already gone).
+    debuggerSessions.delete(source.tabId);
     wsCaptureTabs.delete(source.tabId);
-    // And drop any in-flight screenshot marker (§6): the debugger is gone, so a transient shot on
-    // this tab can no longer detach it in its own finally — clear the marker so the invariant
-    // (a tab lives in AT MOST ONE set) holds and a later feature is not refused by a stale entry.
-    screenshotTabs.delete(source.tabId);
-    // Likewise drop any in-flight execute_js_debugger marker (§6): same transient reasoning as the
-    // screenshot marker above — the debugger is gone, so its finally can no longer detach the tab.
-    evalDebuggerTabs.delete(source.tabId);
+    const trace = traceTabs.get(source.tabId);
+    traceTabs.delete(source.tabId);
+    if (trace && trace.onDetach) trace.onDetach();
   }
 }
 
+// Record one HTTP request event into the capture (§12). A request is keyed by its CDP requestId;
+// a redirect re-sends `requestWillBeSent` with the same id, so it keeps ONE record whose `url` is
+// the final address and whose `redirects` lists the earlier ones. Events for a request that
+// started before the capture (no record) are ignored.
+function netRecordEvent(rec, method, params) {
+  const p = params || {};
+  const id = p.requestId;
+  if (method === "Network.requestWillBeSent") {
+    const request = p.request || {};
+    const known = rec.requests.get(id);
+    if (known && p.redirectResponse) {
+      known.redirects.push(known.url);
+      known.url = request.url;
+      known.method = request.method;
+      known.requestHeaders = request.headers || {};
+      known.postData = request.postData;
+      return;
+    }
+    rec.requests.set(id, {
+      id,
+      method: request.method,
+      url: request.url,
+      redirects: [],
+      type: p.type,
+      ts: p.timestamp,
+      status: null,
+      mime: null,
+      size: null,
+      failed: null,
+      requestHeaders: request.headers || {},
+      postData: request.postData,
+      responseHeaders: null,
+    });
+    while (rec.requests.size > NET_MAX_REQUESTS) {
+      rec.requests.delete(rec.requests.keys().next().value);
+      rec.requestsDropped += 1;
+    }
+    return;
+  }
+  const known = rec.requests.get(id);
+  if (!known) return;
+  if (method === "Network.responseReceived") {
+    const response = p.response || {};
+    known.status = response.status;
+    known.mime = response.mimeType;
+    known.responseHeaders = response.headers || {};
+    if (p.type) known.type = p.type;
+  } else if (method === "Network.loadingFinished") {
+    known.size = p.encodedDataLength;
+  } else if (method === "Network.loadingFailed") {
+    known.failed = p.errorText || "failed";
+  }
+}
+
+const NET_EVENTS = new Set([
+  "Network.requestWillBeSent",
+  "Network.responseReceived",
+  "Network.loadingFinished",
+  "Network.loadingFailed",
+]);
+
 // chrome.debugger.onEvent sink (§12). Registered ONCE at SW init (service-worker.js)
-// alongside onDetach. Only tabs with a live capture record are serviced; every other tab's
-// events (and every non-WS method) are ignored. On `Network.webSocketCreated` the socket URL is
-// stamped onto the record; on a frame received/sent a compact entry is buffered — for a TEXT
-// frame (opcode 1) the payload is kept as `text`, for anything else ONLY an {opcode, size}
-// marker is kept so binary blobs never flood the buffer (or, later, the agent's context).
+// alongside onDetach. `Tracing.tracingComplete` goes to the tab's waiting stop_trace; every other
+// event is serviced only for a tab with a live capture record. HTTP request events go to
+// `netRecordEvent`; on `Network.webSocketCreated` the socket URL is stamped onto the record; on a
+// frame received/sent a compact entry is buffered — for a TEXT frame (opcode 1) the payload is
+// kept as `text`, for anything else ONLY an {opcode, size} marker is kept so binary blobs never
+// flood the buffer (or, later, the agent's context).
 export function handleDebuggerEvent(source, method, params) {
   if (!source || typeof source.tabId !== "number") return;
+  if (method === "Tracing.tracingComplete") {
+    const trace = traceTabs.get(source.tabId);
+    if (trace && trace.onComplete) trace.onComplete(params || {});
+    return;
+  }
   const rec = wsCaptureTabs.get(source.tabId);
   if (!rec) return; // not capturing this tab
+  if (NET_EVENTS.has(method)) {
+    netRecordEvent(rec, method, params);
+    return;
+  }
   if (method === "Network.webSocketCreated") {
     if (params && typeof params.url === "string") rec.url = params.url;
     return;
@@ -2543,34 +2693,80 @@ export function handleDebuggerEvent(source, method, params) {
   wsPushFrame(rec, frame);
 }
 
-// Test-only: reset the module-level debugger state between cases (both structures are
+// Test-only: reset the module-level debugger state between cases (the structures are
 // process-global, so a leftover entry from one test would leak into the next).
 export function __resetDebuggerState() {
-  debuggerAttachedTabs.clear();
+  debuggerSessions.clear();
   wsCaptureTabs.clear();
-  screenshotTabs.clear();
-  evalDebuggerTabs.clear();
+  traceTabs.clear();
+  transientSeq = 0;
 }
+
+// The JS & Debugger checkbox (ALLOW_EXECUTE_JS_KEY), read fresh on every gated verb.
+async function debuggerAllowed() {
+  const stored = await chrome.storage.local.get(ALLOW_EXECUTE_JS_KEY);
+  return !!(stored && stored[ALLOW_EXECUTE_JS_KEY]);
+}
+
+// The shared target guard of the debugger verbs that attach: the tab exists, is loaded and is an
+// http/https page (the debugger never attaches a chrome://, file:// or other privileged surface).
+// Answers `{tab}` or `{failure}`.
+async function debuggerTarget(tabId, verb) {
+  let tab;
+  try {
+    tab = await chrome.tabs.get(tabId);
+  } catch {
+    return { failure: fail(ERR_NO_SUCH_TAB, `no such tab: ${tabId}`) };
+  }
+  const discarded = discardedFail(tab, tabId);
+  if (discarded) return { failure: discarded };
+  if (!isHttpUrl(tab.url)) {
+    return { failure: fail(ERR_PRECONDITION_FAILED, `${verb} target is not an http/https tab`) };
+  }
+  return { tab };
+}
+
+const ATTACH_FAILED =
+  "could not attach debugger — DevTools open on this tab, or another client attached";
 
 // set_focus_emulation {tabId, enabled} (§12). Makes a BACKGROUND tab behave as
 // focused (no timer throttling) without taking the screen from the human. STATEFUL: the
 // emulation holds only while the debugger is attached.
 //
-//   enabled=true  — attach the debugger (unless already ours) and turn emulation on, then
-//                   KEEP it attached. Idempotent: a repeat enable on an already-attached tab
-//                   just re-sends the command, no second attach.
-//   enabled=false — turn emulation off (best-effort) and detach, dropping the tab from our
-//                   set. A tab we do not hold is an idempotent no-op success.
+//   enabled=true  — join the tab's debugger session as owner "focus" (attaching if there is
+//                   none) and turn emulation on, then KEEP the session. Idempotent: a repeat
+//                   enable just re-sends the command.
+//   enabled=false — turn emulation off (best-effort) and release "focus"; the session detaches
+//                   only if no other feature holds it. A tab without focus emulation is an
+//                   idempotent no-op success. Teardown, so NOT behind the checkbox or the tab
+//                   checks (like the set_viewport reset): a teardown that could be refused would
+//                   leave the session and its "being debugged" bar up.
 //
-// Gated at the edge by the SINGLE JS & Debugger checkbox (ALLOW_EXECUTE_JS_KEY), exactly
-// like execute_js — but it carries NO arbitrary code and writes NO js_audit row.
+// The enable is gated at the edge by the SINGLE JS & Debugger checkbox (ALLOW_EXECUTE_JS_KEY),
+// exactly like execute_js — but it carries NO arbitrary code and writes NO js_audit row.
 async function setFocusEmulation(params) {
+  const tabId = params.tabId;
+  if (!params.enabled) {
+    // Only focus emulation's own CDP state and owner are touched — a capture, viewport or trace
+    // sharing the session keeps it.
+    if (holdsDebugger(tabId, "focus")) {
+      // Best-effort: a sendCommand that throws (the tab is mid-teardown) must not stop the release.
+      try {
+        await chrome.debugger.sendCommand({ tabId }, "Emulation.setFocusEmulationEnabled", {
+          enabled: false,
+        });
+      } catch {
+        // fall through to the release
+      }
+      await releaseDebugger(tabId, "focus");
+    }
+    return ok({ enabled: false });
+  }
   const stored = await chrome.storage.local.get(ALLOW_EXECUTE_JS_KEY);
   const allowed = !!(stored && stored[ALLOW_EXECUTE_JS_KEY]);
   if (!allowed) {
     return fail(ERR_JS_DISABLED, "JS & Debugger is disabled in this copy's options");
   }
-  const tabId = params.tabId;
   let tab;
   try {
     tab = await chrome.tabs.get(tabId);
@@ -2582,122 +2778,44 @@ async function setFocusEmulation(params) {
   if (!isHttpUrl(tab.url)) {
     return fail(ERR_PRECONDITION_FAILED, "set_focus_emulation target is not an http/https tab");
   }
-
-  const enabled = !!params.enabled;
-
-  if (enabled) {
-    // A discarded tab cannot be attached: `chrome.debugger.attach` on it fails with
-    // the opaque manifest error, so refuse honestly with `tab_discarded` before the attach. Only
-    // the ENABLE (attach) path needs this — `enabled=false` below is an idempotent teardown (like
-    // stop_ws_capture), and a discarded tab's debugger has already auto-detached anyway, so
-    // gating the teardown would return `tab_discarded` for a state that is already reached.
-    const discarded = discardedFail(tab, tabId);
-    if (discarded) return discarded;
-    // MUTUAL EXCLUSION (§12), symmetric to how `startWsCapture` refuses a tab held by focus
-    // emulation: if a ws capture, an in-flight screenshot OR an in-flight execute_js_debugger already
-    // owns this tab, refuse UP FRONT with `debugger_attach` rather than attaching a second debugger
-    // client — which would throw — or, worse, letting a later `enabled=false` detach that session out
-    // from under itself. Those tabs live ONLY in `wsCaptureTabs` / `screenshotTabs` /
-    // `evalDebuggerTabs`, never in `debuggerAttachedTabs`, so this check is the only thing that keeps
-    // focus emulation off them.
-    if (wsCaptureTabs.has(tabId) || screenshotTabs.has(tabId) || evalDebuggerTabs.has(tabId)) {
-      return fail(
-        ERR_DEBUGGER_ATTACH,
-        "tab is held by an active ws capture, screenshot or execute_js_debugger — " +
-          "let it finish or stop it first",
-      );
-    }
-    // Track whether THIS call is the one that attached the tab, so the sendCommand catch
-    // below only rolls back an attach we ourselves just made (see there).
-    let attachedNow = false;
-    // Attach only if this tab is not already ours — a tab takes ONE debugger client, so a
-    // second attach on our own tab would throw. A repeat enable is therefore just a
-    // re-issued command.
-    //
-    // Accepted race: frames are dispatched concurrently (`_onMessage` in connection.js does
-    // not await), so two simultaneous enable calls on the SAME tab can both read has()===false
-    // before either add()s. The second attach then throws, and the losing call returns
-    // debugger_attach even though the first call attached successfully. The end state is still
-    // consistent (the tab is in the Set once, attached once). An optimistic add() before
-    // attach would let the losing call's rollback delete the winner's record.
-    if (!debuggerAttachedTabs.has(tabId)) {
-      try {
-        await chrome.debugger.attach({ tabId }, DEBUGGER_PROTOCOL_VERSION);
-      } catch {
-        return fail(
-          ERR_DEBUGGER_ATTACH,
-          "could not attach debugger — DevTools open on this tab, or another client attached",
-        );
-      }
-      debuggerAttachedTabs.add(tabId);
-      attachedNow = true;
-    }
-    try {
-      await chrome.debugger.sendCommand({ tabId }, "Emulation.setFocusEmulationEnabled", {
-        enabled: true,
-      });
-    } catch (e) {
-      // The attach succeeded but enabling emulation failed. If WE attached the tab in this
-      // very call, roll that attach back (best-effort detach + untrack) so we do not leave a
-      // visible "debugging this tab" session in an indeterminate state with emulation OFF.
-      // If the tab was attached by an EARLIER call (attachedNow===false), leave it alone: that
-      // prior session may well be fine and the failure could be transient — tearing it down
-      // would break the working attachment on the strength of one failed re-issue.
-      if (attachedNow) {
-        try {
-          await chrome.debugger.detach({ tabId });
-        } catch {
-          // Already gone or never fully attached — nothing to undo on the browser side.
-        }
-        debuggerAttachedTabs.delete(tabId);
-      }
-      return fail(
-        ERR_DEBUGGER_ATTACH,
-        `could not enable focus emulation: ${String((e && e.message) || e)}`,
-      );
-    }
-    return ok({ enabled: true });
+  // A discarded tab cannot be attached: `chrome.debugger.attach` on it fails with the opaque
+  // manifest error, so refuse honestly with `tab_discarded` before the attach.
+  const discarded = discardedFail(tab, tabId);
+  if (discarded) return discarded;
+  // Join the session only if focus emulation does not already hold it, so the sendCommand
+  // catch below rolls back only an ownership THIS call took: a failed re-issue must not tear
+  // down an earlier, working enable.
+  const joinedNow = !holdsDebugger(tabId, "focus");
+  if (joinedNow && !(await acquireDebugger(tabId, "focus"))) {
+    return fail(ERR_DEBUGGER_ATTACH, ATTACH_FAILED);
   }
-
-  // enabled=false: a tab we never attached is an idempotent success (nothing to undo). A tab held
-  // by a ws capture is NOT in `debuggerAttachedTabs` (that set is focus emulation's own marker), so
-  // it falls straight through as a no-op here — disabling focus emulation NEVER detaches a live
-  // capture. Only a tab focus emulation itself attached is torn down below.
-  if (debuggerAttachedTabs.has(tabId)) {
-    // Best-effort: the detach below is what actually drops the emulation (it lapses when the
-    // debugger leaves), so a sendCommand that throws — e.g. the tab is mid-teardown — must
-    // not stop the detach + untrack.
-    try {
-      await chrome.debugger.sendCommand({ tabId }, "Emulation.setFocusEmulationEnabled", {
-        enabled: false,
-      });
-    } catch {
-      // fall through to detach
-    }
-    try {
-      await chrome.debugger.detach({ tabId });
-    } catch {
-      // Already gone (tab closed, DevTools took it): the onDetach listener may have cleared
-      // it, or will. Either way we drop our record below.
-    }
-    debuggerAttachedTabs.delete(tabId);
+  try {
+    await chrome.debugger.sendCommand({ tabId }, "Emulation.setFocusEmulationEnabled", {
+      enabled: true,
+    });
+  } catch (e) {
+    if (joinedNow) await releaseDebugger(tabId, "focus");
+    return fail(
+      ERR_DEBUGGER_ATTACH,
+      `could not enable focus emulation: ${String((e && e.message) || e)}`,
+    );
   }
-  return ok({ enabled: false });
+  return ok({ enabled: true });
 }
 
-// --- WebSocket-frame capture (§12) ------------------------------------------
+// --- Network capture: WS frames + HTTP requests (§12) -----------------------
 //
-// start attaches the debugger,
-// turns on `Network.*` delivery, and opens a ring buffer that `handleDebuggerEvent` fills;
-// read drains that buffer to the agent; stop disables the domain and detaches. The frames
-// carry PAGE DATA (a messenger's conversation), so start rides the SAME gate as execute_js —
-// the checkbox here, and a js_audit row on the service side (src/ext/commands.py) before the
-// send. read/stop carry no code and no new authorisation, so neither writes a row.
+// start joins the tab's debugger session as owner "capture", turns on `Network.*` delivery, and
+// opens the buffers `handleDebuggerEvent` fills — WS frames and HTTP requests; read_ws_frames
+// drains the frames, list_network_requests / get_network_request read the requests; stop disables
+// the domain and releases the owner. The capture carries PAGE DATA (a messenger's conversation),
+// so start rides the SAME gate as execute_js — the checkbox here, and a js_audit row on the
+// service side (src/ext/commands.py) before the send. The readers and stop carry no code and no
+// new authorisation, so none writes a row.
 
 // start_ws_capture {tabId} -> {ok}. Gated by the single JS & Debugger checkbox, guards the
-// target scheme, and is MUTUALLY EXCLUSIVE with focus emulation and with a running capture
-// (one debugger client per tab). On a FRESH attach whose `Network.enable` then fails, the
-// attach is rolled back so no visible "debugging this tab" session is left with no capture.
+// target scheme; a second start on a capturing tab is `precondition_failed`. If
+// `Network.enable` fails, the owner is released again (detaching a session this call attached).
 async function startWsCapture(params) {
   const stored = await chrome.storage.local.get(ALLOW_EXECUTE_JS_KEY);
   const allowed = !!(stored && stored[ALLOW_EXECUTE_JS_KEY]);
@@ -2720,54 +2838,34 @@ async function startWsCapture(params) {
   if (!isHttpUrl(tab.url)) {
     return fail(ERR_PRECONDITION_FAILED, "start_ws_capture target is not an http/https tab");
   }
-  // One debugger client per tab. If focus emulation already holds this tab, a capture is already
-  // running on it, a screenshot is mid-capture, or an execute_js_debugger evaluation is in flight,
-  // refuse up front rather than letting `chrome.debugger.attach` throw "Another debugger is already
-  // attached". Deliberately NOT ref-counted — a single client per tab is the acknowledged limit of
-  // this slice.
-  if (
-    debuggerAttachedTabs.has(tabId) ||
-    wsCaptureTabs.has(tabId) ||
-    screenshotTabs.has(tabId) ||
-    evalDebuggerTabs.has(tabId)
-  ) {
-    return fail(
-      ERR_DEBUGGER_ATTACH,
-      "debugger already attached to this tab " +
-        "(focus emulation, ws capture, screenshot or execute_js_debugger)",
-    );
+  if (wsCaptureTabs.has(tabId)) {
+    return fail(ERR_PRECONDITION_FAILED, "a capture is already running on this tab");
   }
-  try {
-    await chrome.debugger.attach({ tabId }, DEBUGGER_PROTOCOL_VERSION);
-  } catch {
-    return fail(
-      ERR_DEBUGGER_ATTACH,
-      "could not attach debugger — DevTools open on this tab, or another client attached",
-    );
+  // Claim the tab's capture slot BEFORE the first await, so a concurrent second start sees it and
+  // refuses instead of releasing the owner this call takes. Events only arrive after Network.enable.
+  const rec = {
+    url: null,
+    frames: [],
+    dropped: 0,
+    bytes: 0,
+    requests: new Map(),
+    requestsDropped: 0,
+  };
+  wsCaptureTabs.set(tabId, rec);
+  if (!(await acquireDebugger(tabId, "capture"))) {
+    if (wsCaptureTabs.get(tabId) === rec) wsCaptureTabs.delete(tabId);
+    return fail(ERR_DEBUGGER_ATTACH, ATTACH_FAILED);
   }
-  // Ownership marker for THIS feature ONLY: a live capture tab goes into `wsCaptureTabs`, never
-  // into `debuggerAttachedTabs` (that set belongs to focus emulation). The capture record is
-  // written only AFTER `Network.enable` succeeds, below, so a fresh attach whose enable fails
-  // leaves no record at all.
   try {
     await chrome.debugger.sendCommand({ tabId }, "Network.enable", {});
   } catch (e) {
-    // The attach succeeded but enabling the Network domain failed. This call is the one that
-    // attached the tab (the has()-guards above proved it was not ours before), so roll that
-    // attach back — best-effort detach — and write NO capture record. There is nothing to untrack
-    // in a Set: this feature never adds the tab to `debuggerAttachedTabs`, and the `wsCaptureTabs`
-    // record is only written past this catch.
-    try {
-      await chrome.debugger.detach({ tabId });
-    } catch {
-      // Already gone or never fully attached — nothing to undo on the browser side.
-    }
+    if (wsCaptureTabs.get(tabId) === rec) wsCaptureTabs.delete(tabId);
+    await releaseDebugger(tabId, "capture");
     return fail(
       ERR_DEBUGGER_ATTACH,
       `could not enable Network domain: ${String((e && e.message) || e)}`,
     );
   }
-  wsCaptureTabs.set(tabId, { url: null, frames: [], dropped: 0, bytes: 0 });
   return ok({ ok: true });
 }
 
@@ -2810,11 +2908,11 @@ function readWsFrames(params) {
   return ok({ frames, dropped, url: rec.url, remaining: rec.frames.length });
 }
 
-// stop_ws_capture {tabId} -> {ok}. Pure idempotent teardown: best-effort `Network.disable` +
-// detach (both in try — a tab mid-teardown must not stop the cleanup), then drop the tab from
-// BOTH the capture map and the attached set. A tab with no capture is an idempotent success —
-// there is nothing to gate here (no checkbox, no scheme guard): teardown must always be able
-// to run, including after the checkbox was turned off mid-capture.
+// stop_ws_capture {tabId} -> {ok}. Pure idempotent teardown: best-effort `Network.disable`
+// (in try — a tab mid-teardown must not stop the cleanup), drop the capture buffers, release the
+// "capture" owner (the session detaches only if no other feature holds it). A tab with no capture
+// is an idempotent success — there is nothing to gate here (no checkbox, no scheme guard):
+// teardown must always be able to run, including after the checkbox was turned off mid-capture.
 async function stopWsCapture(params) {
   const tabId = params.tabId;
   if (!wsCaptureTabs.has(tabId)) {
@@ -2823,17 +2921,425 @@ async function stopWsCapture(params) {
   try {
     await chrome.debugger.sendCommand({ tabId }, "Network.disable", {});
   } catch {
-    // fall through to detach — the detach is what actually releases the debugger
-  }
-  try {
-    await chrome.debugger.detach({ tabId });
-  } catch {
-    // Already gone (tab closed, DevTools took it): the onDetach listener may have cleared it,
-    // or will. Either way we drop our records below.
+    // fall through to the release
   }
   wsCaptureTabs.delete(tabId);
-  debuggerAttachedTabs.delete(tabId);
+  await releaseDebugger(tabId, "capture");
   return ok({ ok: true });
+}
+
+// The UTF-8 length of `value` serialised as JSON — the weight a row adds to a reply.
+function jsonWeight(value) {
+  return wsTextEncoder.encode(JSON.stringify(value)).length;
+}
+
+// list_network_requests {tabId, urlContains?, maxBytes?} -> {requests, total, omitted, dropped}.
+// A NON-draining read of the capture's request buffer: the same rows come back on the next call.
+// Rows carry no headers and a url cut to NET_ROW_URL_MAX characters; `urlContains` filters by a
+// case-insensitive substring of the full url. The NEWEST matching rows that fit `maxBytes` (their
+// summed JSON weight) are returned in chronological order; `total` counts every match, `omitted`
+// the matches left out by the budget, `dropped` the requests the ring evicted since the start. A
+// tab with no capture is `precondition_failed`.
+function listNetworkRequests(params) {
+  const rec = wsCaptureTabs.get(params.tabId);
+  if (!rec) {
+    return fail(ERR_PRECONDITION_FAILED, "no active capture on this tab (start_ws_capture first)");
+  }
+  const limit =
+    typeof params.maxBytes === "number" && params.maxBytes > 0 ? params.maxBytes : Infinity;
+  const needle =
+    typeof params.urlContains === "string" && params.urlContains !== ""
+      ? params.urlContains.toLowerCase()
+      : null;
+  const matches = [...rec.requests.values()].filter(
+    (r) => needle === null || String(r.url || "").toLowerCase().includes(needle),
+  );
+  const rows = [];
+  let used = 0;
+  for (let i = matches.length - 1; i >= 0; i -= 1) {
+    const r = matches[i];
+    const url = String(r.url || "");
+    const row = {
+      id: r.id,
+      method: r.method,
+      url: url.length > NET_ROW_URL_MAX ? url.slice(0, NET_ROW_URL_MAX) + "…" : url,
+      type: r.type,
+      status: r.status,
+      mime: r.mime,
+      size: r.size,
+      failed: r.failed,
+      ts: r.ts,
+    };
+    const weight = jsonWeight(row);
+    if (used + weight > limit) break;
+    rows.push(row);
+    used += weight;
+  }
+  rows.reverse();
+  return ok({
+    requests: rows,
+    total: matches.length,
+    omitted: matches.length - rows.length,
+    dropped: rec.requestsDropped,
+  });
+}
+
+// The decoded byte length of a base64 string.
+function base64DecodedSize(b64) {
+  const s = String(b64 || "");
+  const pad = s.endsWith("==") ? 2 : s.endsWith("=") ? 1 : 0;
+  return Math.max(0, Math.floor((s.length * 3) / 4) - pad);
+}
+
+// get_network_request {tabId, requestId, maxBytes?} -> {request, body, truncated?, totalBytes?,
+// reason?}. The full record of one captured request plus its response body, fetched with
+// `Network.getResponseBody` on the live session. A text body is cut to `maxBytes` UTF-8 bytes
+// (`truncated` + `totalBytes`); a base64 (binary) body comes back as `{binary, size}` only; a body
+// the browser no longer has (evicted, still loading, a redirect, a failed request) is `null` with
+// the browser's `reason`. No capture, or a request id the capture does not hold, is
+// `precondition_failed`.
+async function getNetworkRequest(params) {
+  const tabId = params.tabId;
+  const rec = wsCaptureTabs.get(tabId);
+  if (!rec) {
+    return fail(ERR_PRECONDITION_FAILED, "no active capture on this tab (start_ws_capture first)");
+  }
+  const entry = rec.requests.get(params.requestId);
+  if (!entry) {
+    return fail(
+      ERR_PRECONDITION_FAILED,
+      `request ${params.requestId} is not in this tab's capture (never seen, or evicted)`,
+    );
+  }
+  const request = { ...entry, redirects: [...entry.redirects] };
+  let got;
+  try {
+    got = await chrome.debugger.sendCommand({ tabId }, "Network.getResponseBody", {
+      requestId: params.requestId,
+    });
+  } catch (e) {
+    return ok({ request, body: null, reason: String((e && e.message) || e) });
+  }
+  if (got && got.base64Encoded) {
+    return ok({ request, body: { binary: true, size: base64DecodedSize(got.body) } });
+  }
+  const text = String((got && got.body) || "");
+  const limit =
+    typeof params.maxBytes === "number" && params.maxBytes > 0 ? params.maxBytes : Infinity;
+  const bytes = wsTextEncoder.encode(text);
+  if (bytes.length <= limit) {
+    return ok({ request, body: text });
+  }
+  // Cut on a byte boundary and drop a severed trailing UTF-8 sequence rather than end in U+FFFD.
+  let cut = limit;
+  while (cut > 0 && (bytes[cut] & 0xc0) === 0x80) cut -= 1;
+  const body = new TextDecoder().decode(bytes.subarray(0, cut));
+  return ok({ request, body, truncated: true, totalBytes: bytes.length });
+}
+
+// --- set_viewport: emulate a screen size (§12) -------------------------------
+
+// set_viewport {tabId, width?, height?, deviceScaleFactor?, mobile?} -> {width, height,
+// deviceScaleFactor, mobile} | {cleared}. With a width or a height: `Emulation.setDeviceMetricsOverride`
+// on the tab's session, held as owner "viewport" (a repeat call re-sends the override; an absent
+// dimension or scale factor is 0, CDP's "do not override"). Gated like set_focus_emulation (checkbox,
+// existing/loaded/http tab). With neither: `Emulation.clearDeviceMetricsOverride` and release —
+// idempotent teardown, NOT behind the checkbox, like stop_ws_capture.
+async function setViewport(params) {
+  const tabId = params.tabId;
+  const width = typeof params.width === "number" ? params.width : null;
+  const height = typeof params.height === "number" ? params.height : null;
+  if (width === null && height === null) {
+    if (holdsDebugger(tabId, "viewport")) {
+      try {
+        await chrome.debugger.sendCommand({ tabId }, "Emulation.clearDeviceMetricsOverride", {});
+      } catch {
+        // fall through to the release
+      }
+      await releaseDebugger(tabId, "viewport");
+    }
+    return ok({ cleared: true });
+  }
+  if (!(await debuggerAllowed())) {
+    return fail(ERR_JS_DISABLED, "JS & Debugger is disabled in this copy's options");
+  }
+  const target = await debuggerTarget(tabId, "set_viewport");
+  if (target.failure) return target.failure;
+  const metrics = {
+    width: width === null ? 0 : width,
+    height: height === null ? 0 : height,
+    deviceScaleFactor:
+      typeof params.deviceScaleFactor === "number" ? params.deviceScaleFactor : 0,
+    mobile: !!params.mobile,
+  };
+  const joinedNow = !holdsDebugger(tabId, "viewport");
+  if (joinedNow && !(await acquireDebugger(tabId, "viewport"))) {
+    return fail(ERR_DEBUGGER_ATTACH, ATTACH_FAILED);
+  }
+  try {
+    await chrome.debugger.sendCommand({ tabId }, "Emulation.setDeviceMetricsOverride", metrics);
+  } catch (e) {
+    if (joinedNow) await releaseDebugger(tabId, "viewport");
+    return fail(
+      ERR_PRECONDITION_FAILED,
+      `could not set the viewport: ${String((e && e.message) || e)}`,
+    );
+  }
+  return ok(metrics);
+}
+
+// --- performance trace (§12) -------------------------------------------------
+
+// The categories chrome-devtools-mcp's performance_start_trace records, so the trace carries what
+// the DevTools Performance panel shows: "-*", then DevTools' DefaultCategories plus the
+// JsSampling and Screenshot optional groups. Sources: chrome-devtools-mcp
+// src/tools/performance.ts (commit 1d692d31ae370105afcf4d826dc36f1c4c22e21a), which spreads
+// DevTools.TracingDefaultCategories / TracingOptionalCategories from devtools-frontend
+// front_end/models/trace/types/TraceEvents.ts (commit 670c8f222bf3cca94e680d1403dcfe5db01315fb).
+// A leading "-" excludes, the way puppeteer's tracing.start splits the list.
+const TRACE_CATEGORIES = [
+  "-*",
+  "blink.console",
+  "blink.user_timing",
+  "loading",
+  "devtools.timeline",
+  "disabled-by-default-devtools.target-rundown",
+  "disabled-by-default-devtools.timeline.frame",
+  "disabled-by-default-devtools.timeline.stack",
+  "disabled-by-default-devtools.timeline",
+  "disabled-by-default-devtools.v8-source-rundown-sources",
+  "disabled-by-default-devtools.v8-source-rundown",
+  "disabled-by-default-layout_shift.debug",
+  "disabled-by-default-v8.inspector",
+  "disabled-by-default-v8.cpu_profiler.hires",
+  "disabled-by-default-lighthouse",
+  "v8.execute",
+  "v8",
+  "cppgc",
+  "navigation,rail",
+  "disabled-by-default-v8.cpu_profiler",
+  "disabled-by-default-devtools.screenshot",
+];
+
+// start_trace {tabId} -> {ok}. `Tracing.start` (stream transfer) on the tab's session, held as
+// owner "trace". The main frame's id and url are read first (`Page.getFrameTree`) for the event
+// stop_trace synthesizes (see withTracingStarted). Gated by the checkbox and the target guards; a
+// second start on a tracing tab is `precondition_failed`, and so is a `Tracing.start` the browser
+// refuses.
+async function startTrace(params) {
+  const tabId = params.tabId;
+  if (!(await debuggerAllowed())) {
+    return fail(ERR_JS_DISABLED, "JS & Debugger is disabled in this copy's options");
+  }
+  const target = await debuggerTarget(tabId, "start_trace");
+  if (target.failure) return target.failure;
+  if (traceTabs.has(tabId)) {
+    return fail(ERR_PRECONDITION_FAILED, "a trace is already running on this tab");
+  }
+  // Claim the slot before the first await so a concurrent second start refuses (see startWsCapture).
+  const trace = { onComplete: null, onDetach: null, mainFrame: null };
+  traceTabs.set(tabId, trace);
+  if (!(await acquireDebugger(tabId, "trace"))) {
+    if (traceTabs.get(tabId) === trace) traceTabs.delete(tabId);
+    return fail(ERR_DEBUGGER_ATTACH, ATTACH_FAILED);
+  }
+  try {
+    const tree = await chrome.debugger.sendCommand({ tabId }, "Page.getFrameTree", {});
+    const main = tree && tree.frameTree && tree.frameTree.frame;
+    if (main && main.id) trace.mainFrame = { frame: main.id, url: main.url || "" };
+  } catch {
+    // No main frame to name: the trace is saved as recorded.
+  }
+  try {
+    await chrome.debugger.sendCommand({ tabId }, "Tracing.start", {
+      transferMode: "ReturnAsStream",
+      traceConfig: {
+        includedCategories: TRACE_CATEGORIES.filter((c) => !c.startsWith("-")),
+        excludedCategories: TRACE_CATEGORIES.filter((c) => c.startsWith("-")).map((c) =>
+          c.slice(1),
+        ),
+      },
+    });
+  } catch (e) {
+    if (traceTabs.get(tabId) === trace) traceTabs.delete(tabId);
+    await releaseDebugger(tabId, "trace");
+    return fail(
+      ERR_PRECONDITION_FAILED,
+      `could not start tracing: ${String((e && e.message) || e)}`,
+    );
+  }
+  return ok({ ok: true });
+}
+
+// Bytes -> base64, in slices: one String.fromCharCode over a multi-MB buffer overflows the
+// argument list.
+function bytesToBase64(bytes) {
+  let bin = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    bin += String.fromCharCode.apply(null, bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(bin);
+}
+
+// Read a CDP IO stream to its end and close it; answers the concatenated bytes.
+async function readTraceStream(tabId, handle) {
+  const chunks = [];
+  let total = 0;
+  for (;;) {
+    const got = await chrome.debugger.sendCommand({ tabId }, "IO.read", { handle });
+    const data = String((got && got.data) || "");
+    let bytes;
+    if (got && got.base64Encoded) {
+      const bin = atob(data);
+      bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i += 1) bytes[i] = bin.charCodeAt(i);
+    } else {
+      bytes = wsTextEncoder.encode(data);
+    }
+    chunks.push(bytes);
+    total += bytes.length;
+    if (!got || got.eof) break;
+  }
+  await chrome.debugger.sendCommand({ tabId }, "IO.close", { handle });
+  const out = new Uint8Array(total);
+  let at = 0;
+  for (const c of chunks) {
+    out.set(c, at);
+    at += c.length;
+  }
+  return out;
+}
+
+// Phases whose events set the trace bounds in the DevTools trace engine (MetaHandler, below).
+const TRACE_BOUNDS_PHASES = new Set(["B", "E", "X", "I"]);
+
+// Adds the TracingStartedInBrowser event a chrome.debugger trace lacks, so the DevTools trace
+// engine reads the file as a page trace (main frame, navigations, Insights) instead of a generic
+// one. Chromium emits that event from the browser process (TracingHandler::EmitFrameTree) and
+// drops the browser process from an untrusted client's trace — an extension is one — in
+// content/browser/devtools/protocol/tracing_handler.cc (commit
+// 0d6289318317a0b26fa92403d88146cef518443d). The event here is SYNTHESIZED, and says so in
+// `args.synthesized`. It carries only what devtools-frontend's
+// front_end/models/trace/handlers/MetaHandler.ts (commit e3a9c0b94a459a526d579d343d1b6eafe8f8ecc7)
+// reads from it: `ts` (the trace start; the earliest bounds-phase timestamp, so the bounds stay as
+// recorded), `args.data` and, per frame, `frame`, `url`, `processId`, no `parent`, and both
+// `isOutermostMainFrame` and `isInPrimaryMainFrame` true. The renderer is the process whose
+// CrRendererMain thread has the earliest event naming the main frame; the event sits on that
+// thread. It goes FIRST in the file: the engine handles events in file order, and a navigationStart
+// counts for the main frame only once the main frame is known. A trace that already has the
+// event, has no such renderer, or does not parse is returned as recorded.
+function withTracingStarted(bytes, mainFrame) {
+  if (!mainFrame) return bytes;
+  let doc;
+  try {
+    doc = JSON.parse(new TextDecoder().decode(bytes));
+  } catch {
+    return bytes;
+  }
+  const events = doc && Array.isArray(doc.traceEvents) ? doc.traceEvents : null;
+  if (!events) return bytes;
+  const rendererMain = new Set();
+  let start = Infinity;
+  for (const e of events) {
+    if (!e || typeof e !== "object") continue;
+    if (e.name === "TracingStartedInBrowser") return bytes;
+    if (e.ph === "M" && e.name === "thread_name" && e.args && e.args.name === "CrRendererMain") {
+      rendererMain.add(`${e.pid}:${e.tid}`);
+    }
+    if (TRACE_BOUNDS_PHASES.has(e.ph) && typeof e.ts === "number" && e.ts > 0 && e.ts < start) {
+      start = e.ts;
+    }
+  }
+  let host = null;
+  for (const e of events) {
+    if (!e || !e.args || !rendererMain.has(`${e.pid}:${e.tid}`)) continue;
+    const a = e.args;
+    const frameId = a.frame || (a.data && a.data.frame) || (a.beginData && a.beginData.frame);
+    if (frameId === mainFrame.frame && (host === null || e.ts < host.ts)) host = e;
+  }
+  if (!host || start === Infinity) return bytes;
+  events.unshift({
+    name: "TracingStartedInBrowser",
+    ph: "I",
+    cat: "disabled-by-default-devtools.timeline",
+    ts: start,
+    pid: host.pid,
+    tid: host.tid,
+    args: {
+      data: {
+        frames: [
+          {
+            frame: mainFrame.frame,
+            url: mainFrame.url,
+            processId: host.pid,
+            isOutermostMainFrame: true,
+            isInPrimaryMainFrame: true,
+          },
+        ],
+      },
+      synthesized: true,
+    },
+  });
+  return wsTextEncoder.encode(JSON.stringify(doc));
+}
+
+// stop_trace {tabId, timeoutMs} -> {path, bytes}. `Tracing.end`, wait for
+// `Tracing.tracingComplete`, read the trace stream to its end, close it, release "trace", add the
+// synthesized TracingStartedInBrowser (withTracingStarted), then
+// save the JSON — a file the DevTools Performance panel loads — into the browser's download dir
+// through chrome.downloads (a `data:` URL: an MV3 worker has no URL.createObjectURL) and wait for
+// the download like download_file. One deadline of `timeoutMs` covers the wait for the trace and
+// the download. Teardown, so NOT behind the checkbox; no trace on the tab — never started, or the
+// debugger detached mid-trace — is `precondition_failed`.
+async function stopTrace(params, nowFn, sleep) {
+  const tabId = params.tabId;
+  const trace = traceTabs.get(tabId);
+  if (!trace || trace.onComplete) {
+    return fail(ERR_PRECONDITION_FAILED, "no trace is running on this tab");
+  }
+  const started = nowFn();
+  const completed = new Promise((resolve) => {
+    trace.onComplete = (event) => resolve({ event });
+    trace.onDetach = () => resolve({ detached: true });
+    sleep(params.timeoutMs).then(() => resolve({ timeout: true }));
+  });
+  let bytes;
+  try {
+    await chrome.debugger.sendCommand({ tabId }, "Tracing.end", {});
+    const outcome = await completed;
+    if (outcome.detached) {
+      return fail(ERR_PRECONDITION_FAILED, "the debugger detached from the tab mid-trace");
+    }
+    if (outcome.timeout) {
+      return fail(
+        ERR_PRECONDITION_FAILED,
+        `the trace did not complete within ${params.timeoutMs}ms`,
+      );
+    }
+    bytes = await readTraceStream(tabId, outcome.event.stream);
+  } catch (e) {
+    return fail(
+      ERR_PRECONDITION_FAILED,
+      `could not collect the trace: ${String((e && e.message) || e)}`,
+    );
+  } finally {
+    if (traceTabs.get(tabId) === trace) traceTabs.delete(tabId);
+    await releaseDebugger(tabId, "trace");
+  }
+  bytes = withTracingStarted(bytes, trace.mainFrame);
+  // The name is fixed rather than caller-supplied: chrome.downloads throws "Invalid filename" on
+  // many names, and that throw lands AFTER the trace was read and the session released, so the
+  // trace would be lost. The agent moves the file where it needs it, as after download_file.
+  const downloadId = await chrome.downloads.download({
+    url: "data:application/json;base64," + bytesToBase64(bytes),
+    filename: `trace-${tabId}-${started}.json`,
+    conflictAction: "uniquify",
+    saveAs: false,
+  });
+  const remaining = Math.max(1, params.timeoutMs - (nowFn() - started));
+  const done = await finishDownload(downloadId, remaining, sleep);
+  if (done.failure) return done.failure;
+  return ok({ path: done.rec.filename, bytes: done.rec.fileSize || done.rec.totalBytes });
 }
 
 // --- screenshot: capture a tab's pixels (§6) ---------------------------------
@@ -2845,10 +3351,12 @@ async function stopWsCapture(params) {
 //   * ACTIVE tab  — the CHEAP path: `chrome.tabs.captureVisibleTab` snaps the visible frame with
 //                   NO debugger, NO js_audit row and WITHOUT taking OS focus. A `selector` crops
 //                   the frame in an OffscreenCanvas.
-//   * BACKGROUND  — the DEBUGGER path: `Page.captureScreenshot` over a TRANSIENT chrome.debugger
-//                   attach (attach — capture — detach, never held, rolled back on failure). It
-//                   rides the SAME single JS & Debugger checkbox as execute_js. A `selector`
-//                   becomes a native CDP `clip`, so the crop happens in the browser.
+//   * BACKGROUND  — the DEBUGGER path: `Page.captureScreenshot` as a TRANSIENT owner of the tab's
+//                   shared debugger session (attached only if there is none, never held). A tab
+//                   that already HAS a session takes this path even when active, so an emulated
+//                   viewport is what gets shot. It rides the SAME single JS & Debugger checkbox
+//                   as execute_js. A `selector` becomes a native CDP `clip`, so the crop happens
+//                   in the browser.
 //
 // Returns `{image, width, height, format}` where `image` is a `data:image/<fmt>;base64,…` URL. The
 // SERVICE side is where the pause gate and the byte-size cap live (see screenshot in tools.py); the
@@ -2950,8 +3458,9 @@ async function screenshot(params) {
   }
 
   // The fork: an active tab is the visible surface captureVisibleTab can snap for free; a
-  // background tab is only reachable through the debugger.
-  if (tab.active === true) {
+  // background tab is only reachable through the debugger. A tab that already has a debugger
+  // session is shot through it even when active: an emulated viewport exists only there.
+  if (tab.active === true && !debuggerSessions.has(params.tabId)) {
     return await screenshotCheap(tab, format, quality, rect);
   }
   return await screenshotDebugger(params.tabId, format, quality, rect);
@@ -3037,8 +3546,9 @@ async function screenshotCheap(tab, format, quality, rect) {
   return ok({ image: `data:image/${format};base64,${base64}`, width: sw, height: sh, format });
 }
 
-// DEBUGGER path (background tab): a TRANSIENT chrome.debugger attach around one
-// Page.captureScreenshot, then detach — the session is never held (unlike set_focus_emulation).
+// DEBUGGER path (a background tab, or any tab with a debugger session): one Page.captureScreenshot
+// as a TRANSIENT owner of the tab's shared session — it attaches only when there is no session,
+// rides a held one (focus, capture, viewport, trace) without detaching it, and never holds it.
 async function screenshotDebugger(tabId, format, quality, rect) {
   const stored = await chrome.storage.local.get(ALLOW_EXECUTE_JS_KEY);
   const allowed = !!(stored && stored[ALLOW_EXECUTE_JS_KEY]);
@@ -3048,43 +3558,24 @@ async function screenshotDebugger(tabId, format, quality, rect) {
       "a background-tab screenshot needs the JS & Debugger checkbox enabled in this copy's options",
     );
   }
-  // One debugger client per tab: if focus emulation, a ws capture, ANOTHER in-flight screenshot or
-  // an in-flight execute_js_debugger already holds this tab, refuse up front rather than letting
-  // attach throw — the same mutual exclusion start_ws_capture uses, now checking ALL FOUR ownership
-  // sets.
-  if (
-    debuggerAttachedTabs.has(tabId) ||
-    wsCaptureTabs.has(tabId) ||
-    screenshotTabs.has(tabId) ||
-    evalDebuggerTabs.has(tabId)
-  ) {
-    return fail(
-      ERR_DEBUGGER_ATTACH,
-      "debugger already attached to this tab " +
-        "(focus emulation, ws capture, screenshot or execute_js_debugger)",
-    );
+  const owner = transientOwner();
+  if (!(await acquireDebugger(tabId, owner))) {
+    return fail(ERR_DEBUGGER_ATTACH, ATTACH_FAILED);
   }
-  try {
-    await chrome.debugger.attach({ tabId }, DEBUGGER_PROTOCOL_VERSION);
-  } catch {
-    return fail(
-      ERR_DEBUGGER_ATTACH,
-      "could not attach debugger — DevTools open on this tab, or another client attached",
-    );
-  }
-  // TRANSIENT ownership marker: hold the tab in `screenshotTabs` — screenshot's OWN set, NOT the
-  // focus-emulation set — only for the duration of the shot so a concurrent focus/ws verb refuses,
-  // then release it in the finally. Using its own set is what stops a concurrent `set_focus_emulation`
-  // from either skipping its attach (seeing the tab as already focus-emulation's) or detaching the
-  // debugger mid-capture. screenshot never KEEPS the debugger — it attaches, captures, detaches.
-  screenshotTabs.add(tabId);
   try {
     const args = { format, fromSurface: true };
     if (typeof quality === "number") args.quality = quality;
     if (rect) {
-      // The CDP clip takes CSS pixels (rectInWorld's own units); scale:1 leaves the surface's
-      // own device-pixel ratio to decide the output resolution.
-      args.clip = { x: rect.x, y: rect.y, width: rect.width, height: rect.height, scale: 1 };
+      // The CDP clip takes CSS pixels (rectInWorld's own units) relative to the DOCUMENT, so the
+      // viewport-relative box is shifted by the page scroll; scale:1 leaves the surface's own
+      // device-pixel ratio to decide the output resolution.
+      args.clip = {
+        x: rect.x + (rect.pageLeft || 0),
+        y: rect.y + (rect.pageTop || 0),
+        width: rect.width,
+        height: rect.height,
+        scale: 1,
+      };
     }
     const shot = await chrome.debugger.sendCommand({ tabId }, "Page.captureScreenshot", args);
     const base64 = (shot && shot.data) || "";
@@ -3093,24 +3584,19 @@ async function screenshotDebugger(tabId, format, quality, rect) {
     return ok({ image, width: measured.width, height: measured.height, format });
   } catch (e) {
     // The attach succeeded but the capture failed (tab crashed / navigated away). Report a page
-    // precondition, not `debugger_attach` — the attach was fine — and roll the attach back below.
+    // precondition, not `debugger_attach` — the attach was fine — and release below.
     return fail(ERR_PRECONDITION_FAILED, `could not capture screenshot: ${String((e && e.message) || e)}`);
   } finally {
-    try {
-      await chrome.debugger.detach({ tabId });
-    } catch {
-      // Already gone (tab closed, DevTools took it): drop our marker regardless.
-    }
-    screenshotTabs.delete(tabId);
+    await releaseDebugger(tabId, owner);
   }
 }
 
 // execute_js_debugger {tabId, code} — the CSP-bypass twin of execute_js (§12). Where execute_js
 // runs the code with `chrome.scripting.executeScript` (indirect eval in the page's MAIN world,
 // which the page's CSP `script-src` `'unsafe-eval'` can forbid), this runs it through a TRANSIENT
-// chrome.debugger attach -> Runtime.evaluate -> detach — the DevTools-console path, which is NOT
-// subject to the page CSP. Lifecycle mirrors screenshotDebugger (attach, one command, detach in a
-// finally) — the session is NEVER held. Runs in the page's default (MAIN) execution context only;
+// owner of the tab's chrome.debugger session -> Runtime.evaluate — the DevTools-console path, which
+// is NOT subject to the page CSP. Lifecycle mirrors screenshotDebugger (acquire, one command,
+// release in a finally) — the session is NEVER held. Runs in the page's default (MAIN) execution context only;
 // there is no `world` choice on this verb. Gated by the SAME JS & Debugger checkbox and audited
 // the SAME way (§12) as execute_js.
 async function executeJsDebugger(params) {
@@ -3134,33 +3620,12 @@ async function executeJsDebugger(params) {
   if (!isHttpUrl(tab.url)) {
     return fail(ERR_PRECONDITION_FAILED, "execute_js_debugger target is not an http/https tab");
   }
-  // One debugger client per tab: refuse up front if focus emulation, a ws capture, a screenshot or
-  // ANOTHER in-flight execute_js_debugger already holds this tab — the same mutual exclusion the
-  // other debugger verbs use, checking ALL FOUR ownership sets.
-  if (
-    debuggerAttachedTabs.has(tabId) ||
-    wsCaptureTabs.has(tabId) ||
-    screenshotTabs.has(tabId) ||
-    evalDebuggerTabs.has(tabId)
-  ) {
-    return fail(
-      ERR_DEBUGGER_ATTACH,
-      "debugger already attached to this tab " +
-        "(focus emulation, ws capture, screenshot or execute_js_debugger)",
-    );
+  // A TRANSIENT owner of the tab's shared session: attaches only when there is none, rides a held
+  // one without detaching it, and is released in the finally.
+  const owner = transientOwner();
+  if (!(await acquireDebugger(tabId, owner))) {
+    return fail(ERR_DEBUGGER_ATTACH, ATTACH_FAILED);
   }
-  try {
-    await chrome.debugger.attach({ tabId }, DEBUGGER_PROTOCOL_VERSION);
-  } catch {
-    return fail(
-      ERR_DEBUGGER_ATTACH,
-      "could not attach debugger — DevTools open on this tab, or another client attached",
-    );
-  }
-  // TRANSIENT ownership marker: hold the tab in `evalDebuggerTabs` — this verb's OWN set — only for
-  // the duration of the evaluation so a concurrent focus/ws/screenshot verb refuses, then release
-  // it in the finally.
-  evalDebuggerTabs.add(tabId);
   try {
     // Runtime.evaluate params (CDP 1.3, per the DevTools-protocol EvaluateRequest reference — each is
     // an independent optional field):
@@ -3175,10 +3640,10 @@ async function executeJsDebugger(params) {
     //                         expression, not `return`.
     //   timeout             — deadline in ms: without it a non-terminating snippet (an infinite loop,
     //                         or an unresolved promise under awaitPromise) would hang sendCommand
-    //                         forever, the finally would never run, and the debugger would stay
-    //                         attached — permanently wedging the tab against every debugger verb. V8
+    //                         forever, the finally would never run, and the transient owner would
+    //                         keep the debugger attached to the tab for good. V8
     //                         TERMINATES at the deadline and returns exceptionDetails instead, so the
-    //                         finally always detaches. The service ALWAYS sends a concrete positive
+    //                         finally always releases. The service ALWAYS sends a concrete positive
     //                         deadline (the caller's clamped timeout_ms, or CMD_TIMEOUT_MS by
     //                         default); the present-and-positive guard is a safety net for a direct
     //                         call that omits it.
@@ -3226,12 +3691,7 @@ async function executeJsDebugger(params) {
       `could not evaluate: ${String((e && e.message) || e)}`,
     );
   } finally {
-    try {
-      await chrome.debugger.detach({ tabId });
-    } catch {
-      // Already gone (tab closed, DevTools took it): drop our marker regardless.
-    }
-    evalDebuggerTabs.delete(tabId);
+    await releaseDebugger(tabId, owner);
   }
 }
 

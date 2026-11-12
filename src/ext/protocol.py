@@ -113,17 +113,18 @@ CMD_POLL_JOB = "poll_job"
 # extension edge, but carries NO arbitrary code and writes NO ``js_audit`` row — it only
 # fakes focus, exfiltrating nothing; a later data-bearing CDP verb needs its own audit.
 CMD_SET_FOCUS_EMULATION = "set_focus_emulation"
-# WebSocket-frame capture (§12) — the data-bearing verb down the
-# chrome.debugger path. ``start_ws_capture`` attaches the debugger and turns on ``Network.*``
-# event delivery so the extension buffers a tab's WS frames; ``read_ws_frames`` drains that
-# buffer to the agent; ``stop_ws_capture`` disables the domain and detaches. Because the frames
-# ship PAGE DATA out (a messenger's conversation — phones, sums, addresses), ``start_ws_capture``
+# Network capture (§12) — the data-bearing verb down the chrome.debugger path.
+# ``start_ws_capture`` joins the tab's shared debugger session and turns on ``Network.*`` event
+# delivery so the extension buffers a tab's WS frames AND its HTTP requests; ``read_ws_frames``
+# drains the frames to the agent; ``stop_ws_capture`` disables the domain and releases the session.
+# Because the capture ships PAGE DATA out (a messenger's conversation — phones, sums, addresses),
+# ``start_ws_capture``
 # is behind the SAME single JS & Debugger checkbox as ``execute_js`` AND writes a ``js_audit``
 # row before the send (:func:`src.ext.commands.send_command` — it is on the audit ALLOWLIST,
 # unlike ``set_focus_emulation`` which fakes focus and exfiltrates nothing). ``read_ws_frames`` is
 # a FIXED, draining read of the already-authorised buffer (no second audit) but is size-capped
-# for privacy; ``stop_ws_capture`` is pure idempotent teardown. One debugger client per tab, so a
-# tab held by focus emulation OR an active capture refuses a second start (``debugger_attach``).
+# for privacy; ``stop_ws_capture`` is pure idempotent teardown. A second start on a capturing tab
+# is ``precondition_failed``; focus emulation, viewport and trace share the session with it.
 CMD_START_WS_CAPTURE = "start_ws_capture"
 CMD_READ_WS_FRAMES = "read_ws_frames"
 CMD_STOP_WS_CAPTURE = "stop_ws_capture"
@@ -140,14 +141,32 @@ CMD_WAKE_TAB = "wake_tab"
 # Capture a tab's pixels — an ORDINARY read verb, the picture twin of ``get_text`` (get_text reads
 # the same page as text, uncropped and unaudited). HYBRID by the target's focus: an ACTIVE tab is
 # snapped cheaply with ``chrome.tabs.captureVisibleTab`` (no debugger, no ``js_audit`` row, no OS
-# focus taken); a BACKGROUND tab needs the chrome.debugger ``Page.captureScreenshot`` path (a
-# TRANSIENT attach — capture — detach, never held), which rides the SAME single JS & Debugger
-# checkbox as ``execute_js``. ``selector`` is OPTIONAL: absent, the whole visible frame; present, a
+# focus taken); a BACKGROUND tab — or any tab with a debugger session (an emulated viewport shows
+# only there) — goes through chrome.debugger ``Page.captureScreenshot`` (a TRANSIENT owner of the
+# tab's shared session, never held), which rides the SAME single JS & Debugger checkbox as
+# ``execute_js``. ``selector`` is OPTIONAL: absent, the whole visible frame; present, a
 # crop to the element's bounding box (cheap path via ``OffscreenCanvas``, debugger path via a native
 # CDP clip). A one-shot READ like ``get_text``, so it is NOT on the audit allowlist and writes NO
 # ``js_audit`` row. The SERVICE side gates it behind the pause switch (it reaches the browser) and
 # caps the returned image's size, refusing an oversized frame with ``precondition_failed``.
 CMD_SCREENSHOT = "screenshot"
+# The HTTP half of the capture ``start_ws_capture`` opens (§12): the same ``Network.*`` delivery
+# records the tab's requests. ``list_network_requests`` is a NON-draining read of that in-memory
+# buffer and never reaches the page; ``get_network_request`` adds one response body through
+# ``Network.getResponseBody`` on the live session, so it is pause-gated. Neither is audited — the
+# channel was audited once, at ``start_ws_capture``.
+CMD_LIST_NETWORK_REQUESTS = "list_network_requests"
+CMD_GET_NETWORK_REQUEST = "get_network_request"
+# Viewport emulation (§12): ``Emulation.setDeviceMetricsOverride`` held on the tab's shared
+# debugger session; width and height both absent clear it (teardown — not pause- or
+# checkbox-gated). Same checkbox as ``set_focus_emulation``, no arbitrary code, no ``js_audit`` row.
+CMD_SET_VIEWPORT = "set_viewport"
+# Performance trace (§12). ``start_trace`` is DATA-BEARING — the trace carries the page's URLs,
+# script names and screenshots — so it is in ``_AUDITED_COMMANDS`` with the synthetic code marker
+# ``[trace:start]``, exactly like ``start_ws_capture``. ``stop_trace`` is teardown (not
+# pause-gated): it ends the trace and saves the JSON through chrome.downloads, answering the path.
+CMD_START_TRACE = "start_trace"
+CMD_STOP_TRACE = "stop_trace"
 
 # --- Command error codes (§6) -----------------------------------------------
 # The `error.code` a failing `response` may carry. These are the extension-side
@@ -170,9 +189,10 @@ ERR_BUSY_DRAGGING = "busy_dragging"
 # caller can tell the owner's "do not touch by hand" shield apart from every other
 # precondition without parsing a message.
 ERR_PINNED_CROSS_WINDOW = "pinned_cross_window"
-# ``set_focus_emulation`` could not attach the debugger to the target tab (§12): DevTools is
-# open on it, or another debugger client already holds it (a tab takes ONE debugger client).
-# Its own code so the agent can tell "unattachable tab" from every other precondition.
+# A debugger verb could not attach the debugger to the target tab (§12): DevTools is open on it,
+# or a client other than this extension already holds it (a tab takes ONE debugger client, which
+# the extension's own features share). Its own code so the agent can tell "unattachable tab" from
+# every other precondition.
 ERR_DEBUGGER_ATTACH = "debugger_attach"
 ERR_INTERNAL = "internal"
 # Service-side only: no live socket for the instance, and the local send/wait

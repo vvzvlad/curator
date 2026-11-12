@@ -41,6 +41,11 @@ import {
   CMD_STOP_WS_CAPTURE,
   CMD_WAKE_TAB,
   CMD_SCREENSHOT,
+  CMD_LIST_NETWORK_REQUESTS,
+  CMD_GET_NETWORK_REQUEST,
+  CMD_SET_VIEWPORT,
+  CMD_START_TRACE,
+  CMD_STOP_TRACE,
   WAIT_POLL_MS,
   WAIT_COMMIT_GRACE_POLLS,
 } from "../src/constants.js";
@@ -3888,11 +3893,12 @@ describe("set_focus_emulation (chrome.debugger)", () => {
     expect(chrome.debugger._attached.has(5)).toBe(true);
   });
 
-  it("disable: turns emulation off, detaches, and drops the tab from the set", async () => {
+  it("disable is a teardown: with the checkbox OFF it still turns emulation off and detaches", async () => {
     chromeWithOneTab();
     await chrome.storage.local.set({ allowExecuteJs: true });
-    // First enable so there is something to tear down.
+    // First enable so there is something to tear down, then switch the checkbox off.
     await dispatchCommand(frame(CMD_SET_FOCUS_EMULATION, { tabId: 5, enabled: true }), ctx());
+    await chrome.storage.local.set({ allowExecuteJs: false });
     const send = vi.spyOn(chrome.debugger, "sendCommand");
     const detach = vi.spyOn(chrome.debugger, "detach");
     const res = await dispatchCommand(
@@ -4106,24 +4112,25 @@ describe("start_ws_capture / read_ws_frames / stop_ws_capture (chrome.debugger)"
     expect(attach).not.toHaveBeenCalled();
   });
 
-  it("mutual exclusion: a tab already held by focus emulation refuses with debugger_attach", async () => {
+  it("shared session: a start on a tab under focus emulation joins its session — no second attach", async () => {
     chromeWithOneTab();
     await chrome.storage.local.set({ allowExecuteJs: true });
-    // focus emulation attaches and KEEPS the tab — it is now in debuggerAttachedTabs.
     await dispatchCommand(frame(CMD_SET_FOCUS_EMULATION, { tabId: 5, enabled: true }), ctx());
     const attach = vi.spyOn(chrome.debugger, "attach");
+    const send = vi.spyOn(chrome.debugger, "sendCommand");
     const res = await dispatchCommand(frame(CMD_START_WS_CAPTURE, { tabId: 5 }), ctx());
-    expect(res.error.code).toBe("debugger_attach");
-    // Refused UP FRONT — no second attach was even attempted (one client per tab).
-    expect(attach).not.toHaveBeenCalled();
+    expect(res).toEqual({ ok: true, result: { ok: true } });
+    expect(attach).not.toHaveBeenCalled(); // rides focus emulation's session
+    expect(send).toHaveBeenCalledWith({ tabId: 5 }, "Network.enable", {});
   });
 
-  it("mutual exclusion: a second start on a capturing tab refuses with debugger_attach", async () => {
+  it("a second start on a capturing tab is precondition_failed (already running), no attach", async () => {
     chromeWithOneTab();
     await startCapture(5);
     const attach = vi.spyOn(chrome.debugger, "attach");
     const res = await dispatchCommand(frame(CMD_START_WS_CAPTURE, { tabId: 5 }), ctx());
-    expect(res.error.code).toBe("debugger_attach");
+    expect(res.error.code).toBe("precondition_failed");
+    expect(res.error.message).toMatch(/already running/);
     expect(attach).not.toHaveBeenCalled();
   });
 
@@ -4295,26 +4302,31 @@ describe("start_ws_capture / read_ws_frames / stop_ws_capture (chrome.debugger)"
     expect(attach).toHaveBeenCalledWith({ tabId: 5 }, "1.3");
   });
 
-  // --- collision with focus emulation: symmetric mutual exclusion (§12) -------
-  it("collision: set_focus_emulation(enabled=true) on a ws-capture tab is refused, capture untouched", async () => {
+  // --- sharing the session with focus emulation (§12) ------------------------
+  it("focus emulation on a capturing tab shares the session; turning it off keeps the capture", async () => {
     chromeWithOneTab();
     await startCapture(5);
     handleDebuggerEvent(...frameEvent("Network.webSocketFrameReceived", 5, 1, "hi", 1.0));
     const attach = vi.spyOn(chrome.debugger, "attach");
     const detach = vi.spyOn(chrome.debugger, "detach");
-    const res = await dispatchCommand(
+    const on = await dispatchCommand(
       frame(CMD_SET_FOCUS_EMULATION, { tabId: 5, enabled: true }),
       ctx(),
     );
-    // Refused UP FRONT: the tab is held by an active ws capture, so focus emulation may not
-    // attach a second debugger client onto it (symmetric to start_ws_capture refusing a
-    // focus-emulation tab). No attach, no detach — the debugger is not touched.
-    expect(res.error.code).toBe("debugger_attach");
-    expect(attach).not.toHaveBeenCalled();
+    expect(on).toEqual({ ok: true, result: { enabled: true } });
+    expect(attach).not.toHaveBeenCalled(); // joined the capture's session
+    const off = await dispatchCommand(
+      frame(CMD_SET_FOCUS_EMULATION, { tabId: 5, enabled: false }),
+      ctx(),
+    );
+    expect(off).toEqual({ ok: true, result: { enabled: false } });
+    // The capture still holds the session, so releasing "focus" detaches nothing.
     expect(detach).not.toHaveBeenCalled();
-    // The capture is intact: its buffer still drains the frame it had.
     const read = await dispatchCommand(frame(CMD_READ_WS_FRAMES, { tabId: 5 }), ctx());
     expect(read.result.frames).toEqual([{ dir: "recv", opcode: 1, ts: 1.0, text: "hi" }]);
+    // The last owner out detaches.
+    await dispatchCommand(frame(CMD_STOP_WS_CAPTURE, { tabId: 5 }), ctx());
+    expect(detach).toHaveBeenCalledWith({ tabId: 5 });
   });
 
   it("collision: set_focus_emulation(enabled=false) on a ws-capture tab does NOT detach and does NOT kill the capture", async () => {
@@ -4327,10 +4339,8 @@ describe("start_ws_capture / read_ws_frames / stop_ws_capture (chrome.debugger)"
       frame(CMD_SET_FOCUS_EMULATION, { tabId: 5, enabled: false }),
       ctx(),
     );
-    // A capture tab is NOT in debuggerAttachedTabs (it lives only in wsCaptureTabs), so disabling
-    // focus emulation is a natural no-op for it — it must not detach the debugger the capture is
-    // riding on. (Before the fix, start added the tab to BOTH sets, so disable saw it as its own
-    // and detached it — silently killing the capture.)
+    // Focus emulation does not hold this session (only "capture" does), so disabling it is a
+    // no-op — it must not detach the debugger the capture is riding on.
     expect(res).toEqual({ ok: true, result: { enabled: false } });
     expect(detach).not.toHaveBeenCalled();
     expect(send).not.toHaveBeenCalled();
@@ -4430,6 +4440,8 @@ describe("tab_discarded guard (#68)", () => {
     ["start_js", CMD_START_JS, { tabId: 5, code: "1", jobId: "job-1" }],
     ["set_focus_emulation", CMD_SET_FOCUS_EMULATION, { tabId: 5, enabled: true }],
     ["start_ws_capture", CMD_START_WS_CAPTURE, { tabId: 5 }],
+    ["set_viewport", CMD_SET_VIEWPORT, { tabId: 5, width: 390, height: 844 }],
+    ["start_trace", CMD_START_TRACE, { tabId: 5 }],
   ];
 
   it.each(gatedVerbs)(
@@ -4583,7 +4595,7 @@ describe("wake_tab (#68)", () => {
 // A document double for rectInWorld: the matched element carries a getBoundingClientRect, and
 // `window.devicePixelRatio` is installed so the body can read it. `badSelectors` throws a
 // SyntaxError like a real engine, exactly as fakeDoc does for the text bodies.
-function withRectDoc(rect, { devicePixelRatio = 1, badSelectors = [] } = {}, fn) {
+function withRectDoc(rect, { devicePixelRatio = 1, badSelectors = [], visualViewport } = {}, fn) {
   const savedDoc = globalThis.document;
   const savedWin = globalThis.window;
   globalThis.document = {
@@ -4596,7 +4608,7 @@ function withRectDoc(rect, { devicePixelRatio = 1, badSelectors = [] } = {}, fn)
       return rect ? { getBoundingClientRect: () => rect } : null;
     },
   };
-  globalThis.window = { devicePixelRatio };
+  globalThis.window = { devicePixelRatio, visualViewport };
   try {
     return fn();
   } finally {
@@ -4606,10 +4618,11 @@ function withRectDoc(rect, { devicePixelRatio = 1, badSelectors = [] } = {}, fn)
 }
 
 describe("rectInWorld — screenshot's injected body", () => {
-  it("returns the element's bounding box plus devicePixelRatio", () => {
-    withRectDoc({ x: 10, y: 20, width: 100, height: 50 }, { devicePixelRatio: 2 }, () => {
+  it("returns the element's bounding box plus devicePixelRatio and the page scroll", () => {
+    const visualViewport = { pageLeft: 7, pageTop: 300 };
+    withRectDoc({ x: 10, y: 20, width: 100, height: 50 }, { devicePixelRatio: 2, visualViewport }, () => {
       expect(rectInWorld("#el")).toEqual({
-        found: true, x: 10, y: 20, width: 100, height: 50, devicePixelRatio: 2,
+        found: true, x: 10, y: 20, width: 100, height: 50, devicePixelRatio: 2, pageLeft: 7, pageTop: 300,
       });
     });
   });
@@ -4924,16 +4937,48 @@ describe("screenshot (§6) — debugger path (background tab)", () => {
     });
   });
 
-  it("mutual exclusion: a tab held by focus emulation refuses with debugger_attach", async () => {
+  it("with selector on a scrolled page: the clip is shifted by the page scroll (document coordinates)", async () => {
+    chromeWithOneTab("https://x/", { active: false });
+    await chrome.storage.local.set({ allowExecuteJs: true });
+    chrome.__state.scriptResults = [
+      { result: { found: true, x: 5, y: 6, width: 30, height: 40, devicePixelRatio: 1, pageLeft: 10, pageTop: 900 } },
+    ];
+    const img = installImaging();
+    const send = vi.spyOn(chrome.debugger, "sendCommand");
+    const res = await dispatchCommand(frame(CMD_SCREENSHOT, { tabId: 5, selector: "#el", format: "png" }), ctx());
+    img.restore();
+    expect(res.ok).toBe(true);
+    const shot = send.mock.calls.find((c) => c[1] === "Page.captureScreenshot");
+    expect(shot[2].clip).toEqual({ x: 15, y: 906, width: 30, height: 40, scale: 1 });
+  });
+
+  it("a tab under focus emulation is shot on the held session — no attach, no detach", async () => {
     chromeWithOneTab("https://x/", { active: false });
     await chrome.storage.local.set({ allowExecuteJs: true });
     await dispatchCommand(frame(CMD_SET_FOCUS_EMULATION, { tabId: 5, enabled: true }), ctx());
     const img = installImaging();
     const attach = vi.spyOn(chrome.debugger, "attach");
+    const detach = vi.spyOn(chrome.debugger, "detach");
     const res = await dispatchCommand(frame(CMD_SCREENSHOT, { tabId: 5 }), ctx());
     img.restore();
-    expect(res.error.code).toBe("debugger_attach");
-    expect(attach).not.toHaveBeenCalled(); // refused up front — one client per tab
+    expect(res.ok).toBe(true);
+    expect(attach).not.toHaveBeenCalled();
+    expect(detach).not.toHaveBeenCalled(); // focus emulation still holds the session
+    expect(chrome.debugger._attached.has(5)).toBe(true);
+  });
+
+  it("an ACTIVE tab with a debugger session is shot through it (the emulated viewport), not captureVisibleTab", async () => {
+    chromeWithOneTab("https://x/", { active: true });
+    await chrome.storage.local.set({ allowExecuteJs: true });
+    await dispatchCommand(frame(CMD_SET_VIEWPORT, { tabId: 5, width: 390, height: 844 }), ctx());
+    const img = installImaging();
+    const cap = vi.spyOn(chrome.tabs, "captureVisibleTab");
+    const send = vi.spyOn(chrome.debugger, "sendCommand");
+    const res = await dispatchCommand(frame(CMD_SCREENSHOT, { tabId: 5 }), ctx());
+    img.restore();
+    expect(res.ok).toBe(true);
+    expect(cap).not.toHaveBeenCalled();
+    expect(send).toHaveBeenCalledWith({ tabId: 5 }, "Page.captureScreenshot", expect.anything());
   });
 
   it("attach that throws (DevTools open / another client) => debugger_attach, untracked", async () => {
@@ -4974,11 +5019,10 @@ describe("screenshot (§6) — debugger path (background tab)", () => {
     expect(attach).toHaveBeenCalledWith({ tabId: 5 }, "1.3");
   });
 
-  // --- ownership race (§6): screenshot uses its OWN transient set, not focus emulation's --------
+  // --- a held verb joining an in-flight shot (§12) ------------------------------------------
   //
-  // A CONCURRENT set_focus_emulation on a tab being screenshotted must neither skip its own attach
-  // nor DETACH the debugger under the in-flight capture: screenshot owns `screenshotTabs`, so
-  // focus/ws verbs see the tab as someone else's and refuse.
+  // A CONCURRENT held verb on a tab being screenshotted joins the shot's session: no second attach,
+  // and the shot's release at the end does NOT detach what the held verb now owns.
 
   // Poll on real macrotasks until a predicate holds (no fake timers in this suite).
   async function waitUntil(pred, tries = 200) {
@@ -4989,9 +5033,9 @@ describe("screenshot (§6) — debugger path (background tab)", () => {
     throw new Error("waitUntil: condition never held");
   }
 
-  // Start a background-tab screenshot and PARK it inside Page.captureScreenshot, so the tab is held
-  // in `screenshotTabs` (attach done, detach not yet) across a concurrent verb — the exact window the
-  // ownership set guards. `finish()` releases the capture, awaits the shot and restores the imaging.
+  // Start a background-tab screenshot and PARK it inside Page.captureScreenshot, so its transient
+  // owner holds the session (attach done, release not yet) across a concurrent verb. `finish()`
+  // releases the capture, awaits the shot and restores the imaging.
   async function beginHeldScreenshot() {
     chromeWithOneTab("https://x/", { active: false });
     await chrome.storage.local.set({ allowExecuteJs: true });
@@ -5001,7 +5045,7 @@ describe("screenshot (§6) — debugger path (background tab)", () => {
     const realSend = chrome.debugger.sendCommand.bind(chrome.debugger);
     vi.spyOn(chrome.debugger, "sendCommand").mockImplementation(async (target, method, params) => {
       if (method === "Page.captureScreenshot") {
-        started = true; // set BEFORE parking: by now screenshotTabs.add(tabId) has already run
+        started = true; // set BEFORE parking: by now the shot's owner is in the session
         await new Promise((r) => { release = r; });
       }
       return realSend(target, method, params);
@@ -5019,19 +5063,20 @@ describe("screenshot (§6) — debugger path (background tab)", () => {
     };
   }
 
-  it("a held screenshot makes a concurrent set_focus_emulation(enabled=true) refuse — the shot is NOT detached", async () => {
+  it("focus emulation enabled during an in-flight shot joins it; the shot's release keeps the session", async () => {
     const held = await beginHeldScreenshot();
+    const attach = vi.spyOn(chrome.debugger, "attach");
     const detach = vi.spyOn(chrome.debugger, "detach");
     const focus = await dispatchCommand(
       frame(CMD_SET_FOCUS_EMULATION, { tabId: 5, enabled: true }),
       ctx(),
     );
-    // Refused up front: the tab is held by an in-flight screenshot (screenshotTabs), so focus
-    // emulation may not attach a second client — and it did NOT detach the running capture.
-    expect(focus.error.code).toBe("debugger_attach");
-    expect(detach).not.toHaveBeenCalled();
+    expect(focus).toEqual({ ok: true, result: { enabled: true } });
     const shot = await held.finish();
-    expect(shot.ok).toBe(true); // the capture completed cleanly once released
+    expect(shot.ok).toBe(true);
+    expect(attach).not.toHaveBeenCalled();
+    expect(detach).not.toHaveBeenCalled(); // focus emulation is still an owner
+    expect(chrome.debugger._attached.has(5)).toBe(true);
   });
 
   it("a held screenshot makes a concurrent set_focus_emulation(enabled=false) a no-op — it does NOT detach the shot", async () => {
@@ -5041,24 +5086,25 @@ describe("screenshot (§6) — debugger path (background tab)", () => {
       frame(CMD_SET_FOCUS_EMULATION, { tabId: 5, enabled: false }),
       ctx(),
     );
-    // A screenshot tab lives ONLY in screenshotTabs, never in debuggerAttachedTabs, so disabling
-    // focus emulation is a natural no-op — it must NOT detach the debugger the capture is riding on.
-    // (Before the fix, screenshot added the tab to debuggerAttachedTabs, so disable saw it as its
-    // own and detached it — killing the in-flight shot.)
+    // Focus emulation does not hold the session, so disabling it touches nothing under the shot.
     expect(focus).toEqual({ ok: true, result: { enabled: false } });
     expect(detach).not.toHaveBeenCalled();
     const shot = await held.finish();
     expect(shot.ok).toBe(true);
   });
 
-  it("a held screenshot makes a concurrent start_ws_capture refuse with debugger_attach", async () => {
+  it("a capture started during an in-flight shot joins it and outlives the shot", async () => {
     const held = await beginHeldScreenshot();
     const attach = vi.spyOn(chrome.debugger, "attach");
+    const detach = vi.spyOn(chrome.debugger, "detach");
     const ws = await dispatchCommand(frame(CMD_START_WS_CAPTURE, { tabId: 5 }), ctx());
-    expect(ws.error.code).toBe("debugger_attach");
-    expect(attach).not.toHaveBeenCalled(); // refused up front — one client per tab
+    expect(ws).toEqual({ ok: true, result: { ok: true } });
     const shot = await held.finish();
     expect(shot.ok).toBe(true);
+    expect(attach).not.toHaveBeenCalled();
+    expect(detach).not.toHaveBeenCalled();
+    const read = await dispatchCommand(frame(CMD_READ_WS_FRAMES, { tabId: 5 }), ctx());
+    expect(read.ok).toBe(true);
   });
 });
 
@@ -5116,17 +5162,55 @@ describe("execute_js_debugger (chrome.debugger Runtime.evaluate)", () => {
     expect(attach).not.toHaveBeenCalled();
   });
 
-  it("a tab held by focus emulation refuses with debugger_attach (one client per tab)", async () => {
+  it("a tab under focus emulation evaluates on the held session — no attach, no detach", async () => {
     chromeWithOneTab();
     await chrome.storage.local.set({ allowExecuteJs: true });
     await dispatchCommand(frame(CMD_SET_FOCUS_EMULATION, { tabId: 5, enabled: true }), ctx());
+    chrome.__state.runtimeEvaluateResult = { result: { value: 2 } };
     const attach = vi.spyOn(chrome.debugger, "attach");
+    const detach = vi.spyOn(chrome.debugger, "detach");
     const res = await dispatchCommand(
-      frame(CMD_EXECUTE_JS_DEBUGGER, { tabId: 5, code: "1" }),
+      frame(CMD_EXECUTE_JS_DEBUGGER, { tabId: 5, code: "1+1" }),
       ctx(),
     );
-    expect(res.error.code).toBe("debugger_attach");
-    expect(attach).not.toHaveBeenCalled(); // refused up front — the tab is someone else's
+    expect(res).toEqual({ ok: true, result: { value: 2 } });
+    expect(attach).not.toHaveBeenCalled();
+    expect(detach).not.toHaveBeenCalled();
+  });
+
+  it("two concurrent evaluations on a fresh tab share ONE attach, and the last out detaches", async () => {
+    chromeWithOneTab();
+    await chrome.storage.local.set({ allowExecuteJs: true });
+    chrome.__state.runtimeEvaluateResult = { result: { value: 1 } };
+    const attach = vi.spyOn(chrome.debugger, "attach");
+    const detach = vi.spyOn(chrome.debugger, "detach");
+    const [a, b] = await Promise.all([
+      dispatchCommand(frame(CMD_EXECUTE_JS_DEBUGGER, { tabId: 5, code: "1" }), ctx()),
+      dispatchCommand(frame(CMD_EXECUTE_JS_DEBUGGER, { tabId: 5, code: "1" }), ctx()),
+    ]);
+    expect(a.ok && b.ok).toBe(true);
+    expect(attach).toHaveBeenCalledTimes(1);
+    expect(detach).toHaveBeenCalledTimes(1);
+    expect(chrome.debugger._attached.has(5)).toBe(false);
+  });
+
+  it("an attach failure fails every concurrent acquirer and leaves no session behind", async () => {
+    chromeWithOneTab();
+    await chrome.storage.local.set({ allowExecuteJs: true });
+    chrome.__state.debuggerAttachError = "Another debugger is already attached";
+    const attach = vi.spyOn(chrome.debugger, "attach");
+    const [a, b] = await Promise.all([
+      dispatchCommand(frame(CMD_EXECUTE_JS_DEBUGGER, { tabId: 5, code: "1" }), ctx()),
+      dispatchCommand(frame(CMD_EXECUTE_JS_DEBUGGER, { tabId: 5, code: "1" }), ctx()),
+    ]);
+    expect(a.error.code).toBe("debugger_attach");
+    expect(b.error.code).toBe("debugger_attach");
+    expect(attach).toHaveBeenCalledTimes(1);
+    // The failed session is gone: once the attach works, a fresh one is made.
+    chrome.__state.debuggerAttachError = null;
+    const c = await dispatchCommand(frame(CMD_EXECUTE_JS_DEBUGGER, { tabId: 5, code: "1" }), ctx());
+    expect(c.ok).toBe(true);
+    expect(attach).toHaveBeenCalledTimes(2);
   });
 
   it("attach that throws (DevTools open / another client) => debugger_attach, untracked", async () => {
@@ -5271,5 +5355,428 @@ describe("execute_js_debugger (chrome.debugger Runtime.evaluate)", () => {
     );
     expect(second).toEqual({ ok: true, result: { value: 1 } });
     expect(chrome.debugger._attached.has(5)).toBe(false);
+  });
+});
+
+// --- HTTP requests in the network capture (§12) -------------------------------
+describe("list_network_requests / get_network_request (the capture's HTTP half)", () => {
+  async function startCapture(tabId = 5) {
+    await chrome.storage.local.set({ allowExecuteJs: true });
+    return dispatchCommand(frame(CMD_START_WS_CAPTURE, { tabId }), ctx());
+  }
+
+  // One request through its lifecycle, as the CDP delivers it.
+  function request(id, url, { ts = 1, status = 200, mime = "text/html", size = 10 } = {}) {
+    handleDebuggerEvent({ tabId: 5 }, "Network.requestWillBeSent", {
+      requestId: id,
+      request: { url, method: "POST", headers: { "X-A": "1" }, postData: "q=1" },
+      type: "Fetch",
+      timestamp: ts,
+    });
+    handleDebuggerEvent({ tabId: 5 }, "Network.responseReceived", {
+      requestId: id,
+      type: "Fetch",
+      response: { url, status, mimeType: mime, headers: { "Content-Type": mime } },
+    });
+    handleDebuggerEvent({ tabId: 5 }, "Network.loadingFinished", { requestId: id, encodedDataLength: size });
+  }
+
+  it("records a request's lifecycle; a row carries no headers", async () => {
+    chromeWithOneTab();
+    await startCapture();
+    request("r1", "https://x/api/a", { ts: 2.5 });
+    const res = await dispatchCommand(frame(CMD_LIST_NETWORK_REQUESTS, { tabId: 5, maxBytes: 40000 }), ctx());
+    expect(res.result).toEqual({
+      requests: [{
+        id: "r1", method: "POST", url: "https://x/api/a", type: "Fetch", status: 200,
+        mime: "text/html", size: 10, failed: null, ts: 2.5,
+      }],
+      total: 1, omitted: 0, dropped: 0,
+    });
+  });
+
+  it("a redirect keeps ONE record with the final url and the prior ones; a failure is recorded", async () => {
+    chromeWithOneTab();
+    await startCapture();
+    handleDebuggerEvent({ tabId: 5 }, "Network.requestWillBeSent", {
+      requestId: "r1", request: { url: "http://x/old", method: "GET", headers: {} }, timestamp: 1,
+    });
+    handleDebuggerEvent({ tabId: 5 }, "Network.requestWillBeSent", {
+      requestId: "r1", request: { url: "https://x/new", method: "GET", headers: {} },
+      redirectResponse: { status: 301 }, timestamp: 2,
+    });
+    handleDebuggerEvent({ tabId: 5 }, "Network.loadingFailed", { requestId: "r1", errorText: "net::ERR_ABORTED" });
+    const list = await dispatchCommand(frame(CMD_LIST_NETWORK_REQUESTS, { tabId: 5 }), ctx());
+    expect(list.result.total).toBe(1);
+    expect(list.result.requests[0].url).toBe("https://x/new");
+    expect(list.result.requests[0].failed).toBe("net::ERR_ABORTED");
+    const got = await dispatchCommand(frame(CMD_GET_NETWORK_REQUEST, { tabId: 5, requestId: "r1" }), ctx());
+    expect(got.result.request.redirects).toEqual(["http://x/old"]);
+  });
+
+  it("urlContains filters case-insensitively; maxBytes keeps the NEWEST rows, in order, and counts the rest", async () => {
+    chromeWithOneTab();
+    await startCapture();
+    request("r1", "https://x/API/1", { ts: 1 });
+    request("r2", "https://x/img.png", { ts: 2 });
+    request("r3", "https://x/api/3", { ts: 3 });
+    request("r4", "https://x/api/4", { ts: 4 });
+    const all = await dispatchCommand(
+      frame(CMD_LIST_NETWORK_REQUESTS, { tabId: 5, urlContains: "/api/", maxBytes: 40000 }), ctx(),
+    );
+    expect(all.result.requests.map((r) => r.id)).toEqual(["r1", "r3", "r4"]);
+    const oneRow = JSON.stringify(all.result.requests[2]).length;
+    const two = await dispatchCommand(
+      frame(CMD_LIST_NETWORK_REQUESTS, { tabId: 5, urlContains: "/api/", maxBytes: oneRow * 2 + 5 }),
+      ctx(),
+    );
+    expect(two.result.requests.map((r) => r.id)).toEqual(["r3", "r4"]);
+    expect(two.result).toMatchObject({ total: 3, omitted: 1 });
+    // NON-draining: the same rows come back.
+    const again = await dispatchCommand(
+      frame(CMD_LIST_NETWORK_REQUESTS, { tabId: 5, urlContains: "/api/", maxBytes: 40000 }), ctx(),
+    );
+    expect(again.result.requests.map((r) => r.id)).toEqual(["r1", "r3", "r4"]);
+  });
+
+  it("a long url is cut in the row, and the ring evicts the oldest requests into dropped", async () => {
+    chromeWithOneTab();
+    await startCapture();
+    request("long", "https://x/" + "a".repeat(1000));
+    for (let i = 0; i < 1001; i += 1) request(`r${i}`, `https://x/${i}`);
+    const res = await dispatchCommand(frame(CMD_LIST_NETWORK_REQUESTS, { tabId: 5, maxBytes: 10_000_000 }), ctx());
+    expect(res.result.total).toBe(1000);
+    expect(res.result.dropped).toBe(2); // "long" and r0
+    expect(res.result.requests[0].id).toBe("r1");
+    request("long2", "https://x/" + "b".repeat(1000));
+    const tail = await dispatchCommand(frame(CMD_LIST_NETWORK_REQUESTS, { tabId: 5, urlContains: "bbb" }), ctx());
+    expect(tail.result.requests[0].url.length).toBe(301); // 300 chars + "…"
+  });
+
+  it("no capture => precondition_failed for both readers", async () => {
+    chromeWithOneTab();
+    const list = await dispatchCommand(frame(CMD_LIST_NETWORK_REQUESTS, { tabId: 5 }), ctx());
+    const get = await dispatchCommand(frame(CMD_GET_NETWORK_REQUEST, { tabId: 5, requestId: "r1" }), ctx());
+    expect(list.error.code).toBe("precondition_failed");
+    expect(get.error.code).toBe("precondition_failed");
+  });
+
+  it("get: the full record plus the text body from Network.getResponseBody", async () => {
+    chromeWithOneTab();
+    await startCapture();
+    request("r1", "https://x/api/a");
+    chrome.__state.responseBody = { body: '{"ok":1}', base64Encoded: false };
+    const send = vi.spyOn(chrome.debugger, "sendCommand");
+    const res = await dispatchCommand(
+      frame(CMD_GET_NETWORK_REQUEST, { tabId: 5, requestId: "r1", maxBytes: 40000 }), ctx(),
+    );
+    expect(send).toHaveBeenCalledWith({ tabId: 5 }, "Network.getResponseBody", { requestId: "r1" });
+    expect(res.result.body).toBe('{"ok":1}');
+    expect(res.result.request).toMatchObject({
+      requestHeaders: { "X-A": "1" }, postData: "q=1", responseHeaders: { "Content-Type": "text/html" },
+    });
+  });
+
+  it("get: a text body past maxBytes is cut with truncated + totalBytes; a binary one is {binary, size}", async () => {
+    chromeWithOneTab();
+    await startCapture();
+    request("r1", "https://x/a");
+    chrome.__state.responseBody = { body: "héllo world", base64Encoded: false };
+    const cut = await dispatchCommand(
+      frame(CMD_GET_NETWORK_REQUEST, { tabId: 5, requestId: "r1", maxBytes: 2 }), ctx(),
+    );
+    // "é" is two bytes: a cut at 2 must not split it.
+    expect(cut.result).toMatchObject({ body: "h", truncated: true, totalBytes: 12 });
+    chrome.__state.responseBody = { body: "AAECAw==", base64Encoded: true };
+    const bin = await dispatchCommand(
+      frame(CMD_GET_NETWORK_REQUEST, { tabId: 5, requestId: "r1", maxBytes: 40000 }), ctx(),
+    );
+    expect(bin.result.body).toEqual({ binary: true, size: 4 });
+  });
+
+  it("get: a body the browser no longer has is null with the reason; an unknown id is precondition_failed", async () => {
+    chromeWithOneTab();
+    await startCapture();
+    request("r1", "https://x/a");
+    chrome.__state.responseBodyError = "No resource with given identifier found";
+    const gone = await dispatchCommand(frame(CMD_GET_NETWORK_REQUEST, { tabId: 5, requestId: "r1" }), ctx());
+    expect(gone.result).toMatchObject({ body: null, reason: "No resource with given identifier found" });
+    const unknown = await dispatchCommand(frame(CMD_GET_NETWORK_REQUEST, { tabId: 5, requestId: "zz" }), ctx());
+    expect(unknown.error.code).toBe("precondition_failed");
+  });
+});
+
+// --- set_viewport (§12) -------------------------------------------------------
+describe("set_viewport (chrome.debugger)", () => {
+  it("checkbox OFF => js_disabled for a set, and the debugger is NOT touched", async () => {
+    chromeWithOneTab();
+    const attach = vi.spyOn(chrome.debugger, "attach");
+    const res = await dispatchCommand(frame(CMD_SET_VIEWPORT, { tabId: 5, width: 390 }), ctx());
+    expect(res.error.code).toBe("js_disabled");
+    expect(attach).not.toHaveBeenCalled();
+  });
+
+  it("set: attaches and sends the override, an absent dimension/scale as 0; a repeat re-sends without a second attach", async () => {
+    chromeWithOneTab();
+    await chrome.storage.local.set({ allowExecuteJs: true });
+    const attach = vi.spyOn(chrome.debugger, "attach");
+    const send = vi.spyOn(chrome.debugger, "sendCommand");
+    const res = await dispatchCommand(frame(CMD_SET_VIEWPORT, { tabId: 5, width: 390, mobile: true }), ctx());
+    const metrics = { width: 390, height: 0, deviceScaleFactor: 0, mobile: true };
+    expect(res).toEqual({ ok: true, result: metrics });
+    expect(send).toHaveBeenCalledWith({ tabId: 5 }, "Emulation.setDeviceMetricsOverride", metrics);
+    await dispatchCommand(frame(CMD_SET_VIEWPORT, { tabId: 5, width: 800, height: 600, deviceScaleFactor: 2 }), ctx());
+    expect(attach).toHaveBeenCalledTimes(1);
+    expect(send).toHaveBeenLastCalledWith({ tabId: 5 }, "Emulation.setDeviceMetricsOverride", {
+      width: 800, height: 600, deviceScaleFactor: 2, mobile: false,
+    });
+  });
+
+  it("clear: clears the override and detaches; with no override it is an idempotent no-op, checkbox OFF too", async () => {
+    chromeWithOneTab();
+    await chrome.storage.local.set({ allowExecuteJs: true });
+    await dispatchCommand(frame(CMD_SET_VIEWPORT, { tabId: 5, width: 390, height: 844 }), ctx());
+    await chrome.storage.local.set({ allowExecuteJs: false }); // teardown is not gated
+    const send = vi.spyOn(chrome.debugger, "sendCommand");
+    const detach = vi.spyOn(chrome.debugger, "detach");
+    const res = await dispatchCommand(frame(CMD_SET_VIEWPORT, { tabId: 5 }), ctx());
+    expect(res).toEqual({ ok: true, result: { cleared: true } });
+    expect(send).toHaveBeenCalledWith({ tabId: 5 }, "Emulation.clearDeviceMetricsOverride", {});
+    expect(detach).toHaveBeenCalledWith({ tabId: 5 });
+    const again = await dispatchCommand(frame(CMD_SET_VIEWPORT, { tabId: 5 }), ctx());
+    expect(again).toEqual({ ok: true, result: { cleared: true } });
+    expect(detach).toHaveBeenCalledTimes(1);
+  });
+
+  it("clear keeps a session another feature holds (focus emulation)", async () => {
+    chromeWithOneTab();
+    await chrome.storage.local.set({ allowExecuteJs: true });
+    await dispatchCommand(frame(CMD_SET_FOCUS_EMULATION, { tabId: 5, enabled: true }), ctx());
+    await dispatchCommand(frame(CMD_SET_VIEWPORT, { tabId: 5, width: 390, height: 844 }), ctx());
+    const detach = vi.spyOn(chrome.debugger, "detach");
+    await dispatchCommand(frame(CMD_SET_VIEWPORT, { tabId: 5 }), ctx());
+    expect(detach).not.toHaveBeenCalled();
+    expect(chrome.debugger._attached.has(5)).toBe(true);
+  });
+
+  it("an override the browser refuses on a fresh attach => precondition_failed, and the attach is released", async () => {
+    chromeWithOneTab();
+    await chrome.storage.local.set({ allowExecuteJs: true });
+    chrome.__state.sendCommandError = "Invalid parameters";
+    const res = await dispatchCommand(frame(CMD_SET_VIEWPORT, { tabId: 5, width: -1 }), ctx());
+    expect(res.error.code).toBe("precondition_failed");
+    expect(chrome.debugger._attached.has(5)).toBe(false);
+  });
+});
+
+// --- start_trace / stop_trace (§12) -----------------------------------------
+describe("start_trace / stop_trace (chrome.debugger)", () => {
+  // stop_trace waits for Tracing.tracingComplete, which reaches the extension through the onEvent
+  // hub the service worker wires to handleDebuggerEvent; the mock emits it after Tracing.end.
+  function chromeForTrace(opts = {}) {
+    globalThis.chrome = createChromeMock({
+      tabs: [{ id: 5, windowId: 1, url: "https://x/" }],
+      downloadFinalState: "complete",
+      downloadRecord: { state: "complete", filename: "/d/trace.json", fileSize: 18 },
+      ...opts,
+    });
+    chrome.debugger.onEvent.addListener(handleDebuggerEvent);
+  }
+
+  async function startTrace() {
+    await chrome.storage.local.set({ allowExecuteJs: true });
+    return dispatchCommand(frame(CMD_START_TRACE, { tabId: 5 }), ctx());
+  }
+
+  it("checkbox OFF => js_disabled, and the debugger is NOT touched", async () => {
+    chromeForTrace();
+    const attach = vi.spyOn(chrome.debugger, "attach");
+    const res = await dispatchCommand(frame(CMD_START_TRACE, { tabId: 5 }), ctx());
+    expect(res.error.code).toBe("js_disabled");
+    expect(attach).not.toHaveBeenCalled();
+  });
+
+  it("start: Tracing.start streams with chrome-devtools-mcp's categories; a second start is precondition_failed", async () => {
+    chromeForTrace();
+    const send = vi.spyOn(chrome.debugger, "sendCommand");
+    expect(await startTrace()).toEqual({ ok: true, result: { ok: true } });
+    const [, method, args] = send.mock.calls.find((c) => c[1] === "Tracing.start");
+    expect(method).toBe("Tracing.start");
+    expect(args.transferMode).toBe("ReturnAsStream");
+    expect(args.traceConfig.excludedCategories).toEqual(["*"]);
+    expect(args.traceConfig.includedCategories).toContain("devtools.timeline");
+    expect(args.traceConfig.includedCategories).toContain("disabled-by-default-devtools.screenshot");
+    const again = await startTrace();
+    expect(again.error.code).toBe("precondition_failed");
+  });
+
+  it("start: a Tracing.start the browser refuses => precondition_failed, attach released", async () => {
+    chromeForTrace({ sendCommandError: "Tracing has already been started" });
+    const res = await startTrace();
+    expect(res.error.code).toBe("precondition_failed");
+    expect(chrome.debugger._attached.has(5)).toBe(false);
+  });
+
+  it("stop: ends, reads the stream to eof, closes it, detaches, and downloads the JSON", async () => {
+    chromeForTrace({
+      traceChunks: [
+        { data: '{"traceEvents":[', eof: false },
+        { data: btoa("]}"), base64Encoded: true, eof: true },
+      ],
+    });
+    await startTrace();
+    const send = vi.spyOn(chrome.debugger, "sendCommand");
+    const dl = vi.spyOn(chrome.downloads, "download");
+    const res = await dispatchCommand(
+      frame(CMD_STOP_TRACE, { tabId: 5, timeoutMs: 5000 }),
+      ctx({ sleep: neverSleep }),
+    );
+    expect(res).toEqual({ ok: true, result: { path: "/d/trace.json", bytes: 18 } });
+    const methods = send.mock.calls.map((c) => c[1]);
+    expect(methods).toEqual(["Tracing.end", "IO.read", "IO.read", "IO.close"]);
+    expect(send).toHaveBeenCalledWith({ tabId: 5 }, "IO.close", { handle: "trace-stream" });
+    expect(chrome.debugger._attached.has(5)).toBe(false);
+    const opts = dl.mock.calls[0][0];
+    expect(opts.filename).toBe(`trace-5-${NOW}.json`);
+    expect(atob(opts.url.slice("data:application/json;base64,".length))).toBe('{"traceEvents":[]}');
+  });
+
+  it("stop: prepends a synthesized TracingStartedInBrowser for the main frame's renderer main thread", async () => {
+    const recorded = [
+      { name: "thread_name", ph: "M", pid: 7, tid: 1, ts: 0, args: { name: "CrRendererMain" } },
+      { name: "Layout", ph: "X", pid: 9, tid: 3, ts: 50, dur: 1, args: { beginData: { frame: "F1" } } },
+      { name: "RunTask", ph: "X", pid: 7, tid: 1, ts: 100, dur: 5, args: {} },
+      { name: "navigationStart", ph: "R", pid: 7, tid: 1, ts: 20, args: { frame: "F1", data: {} } },
+      { name: "ParseHTML", ph: "X", pid: 7, tid: 1, ts: 120, dur: 2, args: { beginData: { frame: "F1" } } },
+    ];
+    chromeForTrace({
+      frameTree: { frame: { id: "F1", url: "https://x/" } },
+      traceChunks: [{ data: JSON.stringify({ traceEvents: recorded }), eof: true }],
+    });
+    await startTrace();
+    const dl = vi.spyOn(chrome.downloads, "download");
+    await dispatchCommand(frame(CMD_STOP_TRACE, { tabId: 5, timeoutMs: 5000 }), ctx({ sleep: neverSleep }));
+    const saved = JSON.parse(atob(dl.mock.calls[0][0].url.slice("data:application/json;base64,".length)));
+    // ts: the earliest B/E/X/I event (navigationStart is "R"); pid/tid: renderer 7's main thread,
+    // the only CrRendererMain naming F1 (pid 9's Layout is not on one).
+    expect(saved.traceEvents).toEqual([
+      {
+        name: "TracingStartedInBrowser",
+        ph: "I",
+        cat: "disabled-by-default-devtools.timeline",
+        ts: 50,
+        pid: 7,
+        tid: 1,
+        args: {
+          data: {
+            frames: [
+              { frame: "F1", url: "https://x/", processId: 7, isOutermostMainFrame: true, isInPrimaryMainFrame: true },
+            ],
+          },
+          synthesized: true,
+        },
+      },
+      ...recorded,
+    ]);
+  });
+
+  it.each([
+    ["does not parse", '{"traceEvents":[{"name":"x"'],
+    [
+      "already has the event",
+      JSON.stringify({
+        traceEvents: [
+          { name: "TracingStartedInBrowser", ph: "I", pid: 1, tid: 1, ts: 5, args: {} },
+          { name: "thread_name", ph: "M", pid: 7, tid: 1, ts: 0, args: { name: "CrRendererMain" } },
+          { name: "ParseHTML", ph: "X", pid: 7, tid: 1, ts: 10, dur: 1, args: { beginData: { frame: "F1" } } },
+        ],
+      }, null, 1),
+    ],
+    [
+      "has no CrRendererMain naming the frame",
+      JSON.stringify({
+        traceEvents: [{ name: "ParseHTML", ph: "X", pid: 7, tid: 1, ts: 10, dur: 1, args: { beginData: { frame: "F1" } } }],
+      }, null, 1),
+    ],
+  ])("stop: a trace that %s is saved byte for byte as recorded", async (_label, recorded) => {
+    chromeForTrace({
+      frameTree: { frame: { id: "F1", url: "https://x/" } },
+      traceChunks: [{ data: recorded, eof: true }],
+    });
+    await startTrace();
+    const dl = vi.spyOn(chrome.downloads, "download");
+    const res = await dispatchCommand(frame(CMD_STOP_TRACE, { tabId: 5, timeoutMs: 5000 }), ctx({ sleep: neverSleep }));
+    expect(res.ok).toBe(true);
+    expect(atob(dl.mock.calls[0][0].url.slice("data:application/json;base64,".length))).toBe(recorded);
+  });
+
+  it("stop: a trace under focus emulation keeps the session", async () => {
+    chromeForTrace();
+    await startTrace();
+    await dispatchCommand(frame(CMD_SET_FOCUS_EMULATION, { tabId: 5, enabled: true }), ctx());
+    const detach = vi.spyOn(chrome.debugger, "detach");
+    const res = await dispatchCommand(
+      frame(CMD_STOP_TRACE, { tabId: 5, timeoutMs: 5000 }),
+      ctx({ sleep: neverSleep }),
+    );
+    expect(res.ok).toBe(true);
+    expect(detach).not.toHaveBeenCalled();
+  });
+
+  it("stop with no trace, or after the debugger detached, is precondition_failed", async () => {
+    chromeForTrace();
+    const none = await dispatchCommand(frame(CMD_STOP_TRACE, { tabId: 5, timeoutMs: 5000 }), ctx());
+    expect(none.error.code).toBe("precondition_failed");
+    await startTrace();
+    handleDebuggerDetach({ tabId: 5 });
+    const gone = await dispatchCommand(frame(CMD_STOP_TRACE, { tabId: 5, timeoutMs: 5000 }), ctx());
+    expect(gone.error.code).toBe("precondition_failed");
+  });
+
+  it("a detach while stop waits for the trace ends it with precondition_failed", async () => {
+    chromeForTrace({ traceNeverCompletes: true });
+    await startTrace();
+    const stopP = dispatchCommand(
+      frame(CMD_STOP_TRACE, { tabId: 5, timeoutMs: 5000 }),
+      ctx({ sleep: neverSleep }),
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    handleDebuggerDetach({ tabId: 5 });
+    const res = await stopP;
+    expect(res.error.code).toBe("precondition_failed");
+    expect(res.error.message).toMatch(/detached/);
+  });
+
+  it("a trace that never completes ends at the deadline and releases the session", async () => {
+    chromeForTrace({ traceNeverCompletes: true });
+    await startTrace();
+    const res = await dispatchCommand(
+      frame(CMD_STOP_TRACE, { tabId: 5, timeoutMs: 5000 }),
+      ctx({ sleep: async () => {} }),
+    );
+    expect(res.error.code).toBe("precondition_failed");
+    expect(chrome.debugger._attached.has(5)).toBe(false);
+  });
+});
+
+// --- onDetach drops the whole shared session (§12) ----------------------------
+describe("onDetach with several features on one session", () => {
+  it("drops the session and every feature's state; the next verb attaches afresh", async () => {
+    chromeWithOneTab();
+    await chrome.storage.local.set({ allowExecuteJs: true });
+    await dispatchCommand(frame(CMD_SET_FOCUS_EMULATION, { tabId: 5, enabled: true }), ctx());
+    await dispatchCommand(frame(CMD_START_WS_CAPTURE, { tabId: 5 }), ctx());
+    await dispatchCommand(frame(CMD_SET_VIEWPORT, { tabId: 5, width: 390, height: 844 }), ctx());
+    handleDebuggerDetach({ tabId: 5 });
+    const read = await dispatchCommand(frame(CMD_LIST_NETWORK_REQUESTS, { tabId: 5 }), ctx());
+    expect(read.error.code).toBe("precondition_failed");
+    const send = vi.spyOn(chrome.debugger, "sendCommand");
+    // Focus emulation and the viewport no longer hold anything: their teardowns are no-ops.
+    await dispatchCommand(frame(CMD_SET_FOCUS_EMULATION, { tabId: 5, enabled: false }), ctx());
+    await dispatchCommand(frame(CMD_SET_VIEWPORT, { tabId: 5 }), ctx());
+    expect(send).not.toHaveBeenCalled();
+    const attach = vi.spyOn(chrome.debugger, "attach");
+    await dispatchCommand(frame(CMD_START_WS_CAPTURE, { tabId: 5 }), ctx());
+    expect(attach).toHaveBeenCalledWith({ tabId: 5 }, "1.3");
   });
 });

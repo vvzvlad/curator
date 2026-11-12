@@ -158,6 +158,17 @@ export function createChromeMock(opts = {}) {
     // default mirrors a serializable `null` result ({result:{value:null}}); a test overrides it to
     // return a value, an exceptionDetails (the code threw), or an unserializable RemoteObject.
     runtimeEvaluateResult: opts.runtimeEvaluateResult || { result: { value: null } },
+    // get_network_request: what `Network.getResponseBody` answers, or the error it throws when
+    // `responseBodyError` is set (the browser no longer has the body).
+    responseBody: opts.responseBody || { body: "", base64Encoded: false },
+    responseBodyError: opts.responseBodyError || null,
+    // stop_trace: the chunks `IO.read` hands out in order. `Tracing.end` emits
+    // `Tracing.tracingComplete` on `debugger.onEvent` a macrotask later unless
+    // `traceNeverCompletes` is set.
+    traceChunks: opts.traceChunks || [{ data: '{"traceEvents":[]}', eof: true }],
+    traceNeverCompletes: opts.traceNeverCompletes || false,
+    // start_trace: the `frameTree` `Page.getFrameTree` answers with; unset, it answers `{}`.
+    frameTree: opts.frameTree || null,
     scriptResults: opts.scriptResults || [{ result: null }], // scripting.executeScript return
     // ⚠️ DEFERRED COMMIT, opt-in. Real `tabs.update({url})` does NOT change `tab.url`:
     // until the navigation commits, `tabs.get` answers the PREVIOUS url and the target
@@ -440,6 +451,25 @@ export function createChromeMock(opts = {}) {
         // throws first, modelling a CDP-level failure of the evaluate call.
         if (method === "Runtime.evaluate") {
           return state.runtimeEvaluateResult;
+        }
+        if (method === "Network.getResponseBody") {
+          if (state.responseBodyError) throw new Error(state.responseBodyError);
+          return state.responseBody;
+        }
+        if (method === "Tracing.end" && !state.traceNeverCompletes) {
+          setTimeout(
+            () =>
+              chrome.debugger.onEvent._emit({ tabId }, "Tracing.tracingComplete", {
+                stream: "trace-stream",
+              }),
+            0,
+          );
+        }
+        if (method === "IO.read") {
+          return state.traceChunks.shift() || { data: "", eof: true };
+        }
+        if (method === "Page.getFrameTree" && state.frameTree) {
+          return { frameTree: state.frameTree };
         }
         return {};
       },
