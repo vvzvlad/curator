@@ -5,8 +5,8 @@ loads, and ``generate`` only wraps that shared bundle in a per-instance ``.app``
 profile. Neither bakes in a service address or a secret; both are entered per profile
 through the enrollment settings UI.
 
-There is no signing key: nothing reads the ``chrome-extension://`` id (see
-``src/api/cors.py``), so Chromium derives it from the load path.
+There is no signing key: nothing reads the ``chrome-extension://`` id (the service
+checks no origin), so Chromium derives it from the load path.
 """
 
 from __future__ import annotations
@@ -80,7 +80,7 @@ def build_stamp(extension_dir: str | Path) -> tuple[str, str, str] | None:
     A build must never fail over this. No git on PATH, not a git repo, an empty or broken
     repo, a shallow clone, a manifest that is not a JSON object, a git that hangs: each
     returns ``None`` (the caller then copies the manifest verbatim) with a note on stderr.
-    An unstamped bundle shows the base literal on the extension card ("Tabs Curator
+    An unstamped bundle shows the base literal on the extension card ("Curator
     0.1.0"), indistinguishable from an older build that did not reload, so the stderr note
     is the only signal.
 
@@ -258,7 +258,7 @@ def cmd_generate(args: argparse.Namespace) -> int:
 
 
 def cmd_bundle(args: argparse.Namespace) -> int:
-    """Build the UNIVERSAL extension bundle (§9) — a copy plus the build stamp.
+    """Build the UNIVERSAL extension bundle (§13) — a copy plus the build stamp.
 
     Like ``generate`` this needs no token, service URL, instanceId or signing key: the
     build is universal, serviceUrl and the per-install secret are entered per profile.
@@ -333,7 +333,7 @@ def cmd_bundle(args: argparse.Namespace) -> int:
     print(
         "  The chrome-extension:// id is Chromium's hash of this dir's absolute path, so "
         "it changes if you move or rename it. The SERVICE does not care: no origin is "
-        "checked on /ext and /api/* CORS accepts any origin. The BROWSER does — a new id "
+        "checked on /ext or /api/*. The BROWSER does — a new id "
         "is a new origin with an empty chrome.storage.local, i.e. a re-enrolment. Rebuild "
         "in place (--force) instead of moving the dir."
     )
@@ -640,7 +640,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     b.add_argument("--out", required=True, help="output dir for the universal bundle")
     # Deliberately NO --token/--token-file, --service-url or --instance-id: the universal
-    # build bakes in none of them (§9) — they are per-profile settings under enrollment.
+    # build bakes in none of them (§13) — they are per-profile settings under enrollment.
     # And deliberately NO --key-file: there is no signing key anymore (see the module
     # docstring), so the id is the load-path hash and nothing reads it.
     b.add_argument(

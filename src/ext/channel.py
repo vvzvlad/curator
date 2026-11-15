@@ -24,7 +24,6 @@ from typing import Any
 from loguru import logger
 from starlette.websockets import WebSocket, WebSocketDisconnect
 
-from src.api.auth_metrics import auth_rejections
 from src.curator.enroll import read_enroll_window
 from src.db import queries
 from src.ext import protocol
@@ -43,8 +42,8 @@ _FIRST_FRAME_TIMEOUT_S = 10
 # enroll_request, and a socket that will say nothing for the full _FIRST_FRAME_TIMEOUT_S.
 # One shared ceiling therefore lets a flood of silent sockets hold every slot: at
 # ENROLL_PREAUTH_MAX=128 and a 10 s timeout, ~13 connections per second keep the whole
-# fleet's RECONNECTS refused indefinitely — every instance falls out of curation while the
-# alerts read "absent", and it costs the attacker no credential at all.
+# fleet's RECONNECTS refused indefinitely — every instance drops off the MCP, and it costs
+# the attacker no credential at all.
 #
 # A smaller hard ceiling on silent sockets would refuse reconnects too (a reconnect is
 # silent until accepted), making the attack cheaper. What separates them is TIME: a real
@@ -99,8 +98,8 @@ _MAX_SECRET = 128
 # means the peer holds an enrolled secret — it does not make the rest of the frame trusted,
 # and ``sessionId`` lands in the DB and from there on operator-facing surfaces.
 # ``sessionId`` is IDENTITY, not display text: the mirror compares it verbatim against the
-# value later reported in snapshots, and a relocation stays live only while both endpoints'
-# sessions still match. Truncating it would silently corrupt those comparisons, so an
+# value later reported in snapshots, and an agent echoes it back as ``expected_session``.
+# Truncating it would silently corrupt those comparisons, so an
 # oversized/non-str session id is a malformed frame (REJECT_PROTOCOL) — the same rule
 # install_uuid / secret already follow.
 _MAX_SESSION_ID = 200
@@ -108,12 +107,6 @@ _MAX_SESSION_ID = 200
 
 def _now_ms() -> int:
     return int(time.time() * 1000)
-
-
-def _count_rejection(app) -> None:
-    # In-process counter; a later phase's /metrics exports it
-    # (curator_auth_rejections_total). Kept on app.state, no endpoint here yet.
-    app.state.ext_rejections = getattr(app.state, "ext_rejections", 0) + 1
 
 
 async def ext_channel(websocket: WebSocket) -> None:
@@ -137,8 +130,6 @@ async def ext_channel(websocket: WebSocket) -> None:
     silent = getattr(app.state, "ext_silent_count", 0)
     first_frame_timeout = first_frame_timeout_s(silent, settings.enroll_preauth_max)
     if preauth >= settings.enroll_preauth_max:
-        auth_rejections.incr("capacity")
-        _count_rejection(app)
         try:
             await websocket.close()  # pre-accept: a handshake rejection, no TLS session
         except Exception:  # noqa: BLE001 - peer may already be gone
@@ -267,8 +258,8 @@ async def _handle_enroll(
     **DB reads are rationed against the credential check.** This handler runs on a
     completely UNAUTHENTICATED socket, and every ``Database.read`` opens a fresh sqlite
     connection on a thread from the shared pool — so each read a hostile peer can trigger
-    before its code is checked is a lever on the whole service (the curator pass,
-    ``/api/state`` and ``/metrics`` all queue behind the same pool). Hence:
+    before its code is checked is a lever on the whole service (every MCP read and the
+    other sockets' writes queue behind the same pool). Hence:
 
     * the ``protocolVersion`` gate — the one check that needs no DB at all — runs FIRST,
       so a wrong-version flood costs zero connections;
@@ -374,8 +365,7 @@ async def _handle_enroll(
         # ENROLL_ID_TAKEN (the name belongs to a live instance) and ENROLL_SECRET_TAKEN (a
         # different live id already carries this secret — unreachable for an honest client,
         # whose secret is 32 fresh random bytes) are the same answer to the peer: the
-        # identity you asked for is not available. Counted under one label so the alert
-        # on it means one thing.
+        # identity you asked for is not available.
         await _reject_enroll(websocket, app, protocol.ENROLL_ID_TAKEN)
         return
     logger.info("enrolled instance {} (install {})", instance_id, install_uuid[:18])
@@ -389,14 +379,11 @@ async def _handle_enroll(
 
 
 async def _reject_enroll(websocket: WebSocket, app, reason: str) -> None:
-    """Count + send ``enroll_rejected{reason}`` + close. Writes NO row, by construction.
+    """Send ``enroll_rejected{reason}`` + close. Writes NO row, by construction.
 
     The enroll twin of :func:`_reject` (which answers on the hello path and can record the
     reason on a known instances row); an enroll_request has no row to record against.
     """
-    # Stable metric labels: issue §37 alerts on exactly ``enroll_bad_code``.
-    auth_rejections.incr("enroll_" + reason)
-    _count_rejection(app)
     try:
         await websocket.send_json(
             {"type": protocol.TYPE_ENROLL_REJECTED, "reason": reason}
@@ -440,7 +427,7 @@ async def _handle_hello(
     instance_id, status = resolved
     if status == "revoked":
         # A known-but-revoked instance: record the reject on ITS row (still revoked),
-        # tell the client to stop (§7).
+        # tell the client to stop (§6).
         await _reject(websocket, app, instance_id, protocol.REJECT_REVOKED)
         return None
     if status != "active":
@@ -560,11 +547,7 @@ def _new_request_id() -> str:
 
 
 async def _reject(websocket: WebSocket, app, instance_id: str | None, reason: str) -> None:
-    """Record (when we have an id), count, send a failing hello_ack, and close."""
-    _count_rejection(app)
-    # Also feed the process-memory curator_auth_rejections_total (§12); the reason
-    # is the protocol reject code (auth / protocol / origin / duplicate / instance).
-    auth_rejections.incr(reason)
+    """Record (when we have an id), send a failing hello_ack, and close."""
     if instance_id:
         db = app.state.db
         await db.write(
@@ -615,7 +598,6 @@ async def _handle_snapshot(
     if registry.get(instance_id) is not conn_state:
         return
     sent_at = conn_state.pending_sent_at
-    applied_id = pending
     conn_state.pending_snapshot_id = None
     conn_state.pending_sent_at = None
     now = _now_ms()
@@ -624,9 +606,6 @@ async def _handle_snapshot(
             c, instance_id, msg, sent_at, now, conn_state.conn_epoch
         )
     )
-    # Record WHICH request id was just applied so the curator pass can key its
-    # readiness on the id it sent (§7), never on the shared ``snapshot_at`` column.
-    conn_state.last_applied_snapshot_id = applied_id
     # Keep the connection's notion of the live session in sync with what it just
     # reported (used to reject stale replies / future readiness checks).
     conn_state.session_id = msg.get("sessionId")

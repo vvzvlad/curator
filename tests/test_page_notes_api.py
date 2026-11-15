@@ -77,10 +77,7 @@ def test_page_note_is_stored_under_the_sending_instance(client, tmp_path):
     assert created_at > 0
 
 
-def test_page_note_obeys_the_degraded_and_stop_gates(client, tmp_path):
-    assert client.post("/api/pause", headers=admin_headers()).status_code == 200
-    r = client.post("/api/page_notes", json=NOTE, headers=HEADERS)
-    assert r.status_code == 423 and r.json()["error"] == "stopped"
+def test_page_note_obeys_the_degraded_gate(client, tmp_path):
     client.app.state.degraded = True
     assert client.post("/api/page_notes", json=NOTE, headers=HEADERS).status_code == 503
     assert _rows(tmp_path) == []

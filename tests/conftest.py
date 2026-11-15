@@ -2,9 +2,8 @@ import os
 
 # Provide the required tokens BEFORE any test module imports src.settings
 # (Settings() is instantiated at import time and would otherwise fail because
-# METRICS_TOKEN / ADMIN_TOKEN / GROQ_API_KEY have no default). In CI the same variables
-# are injected via the workflow's `env:` block.
-os.environ.setdefault("METRICS_TOKEN", "test-metrics-token")
+# ADMIN_TOKEN / GROQ_API_KEY have no default). In CI the same variables are injected via
+# the workflow's `env:` block.
 os.environ.setdefault("ADMIN_TOKEN", "test-admin-token")
 os.environ.setdefault("GROQ_API_KEY", "test-groq-key")
 
@@ -15,29 +14,24 @@ from types import SimpleNamespace  # noqa: E402 - must follow the env defaults a
 
 import pytest  # noqa: E402
 
-METRICS_TOKEN = "test-metrics-token"
 ADMIN_TOKEN = "test-admin-token"
 GROQ_API_KEY = "test-groq-key"
 
 # --- THE settings surface for tests ------------------------------------------
 # One shared settings object: a field missing from a hand-rolled fixture surfaces as an
-# ``AttributeError`` inside the background curator pass the TestClient's real lifespan
-# starts, in an unrelated test.
+# ``AttributeError`` deep inside the app, in an unrelated test.
 #
 # Mirrors ``src.settings.Settings`` field for field (the app reads attributes off this
 # object, so a missing one is an AttributeError at the worst possible moment). When
 # ``Settings`` gains a field, add it HERE and every test file inherits it.
 _DEFAULTS: dict = {
     # tokens / transport
-    "metrics_token": METRICS_TOKEN,
     "admin_token": ADMIN_TOKEN,
     "groq_api_key": GROQ_API_KEY,
     "protocol_version": 1,
     "host": "0.0.0.0",
     "port": 8000,
     # timings — deliberately test-shaped, not production-shaped
-    "idle_minutes": 60,
-    "tick_ms": 60_000,
     # A ping in the middle of a synchronous websocket exchange steals the frame the
     # test is waiting for, so the heartbeat is parked far away.
     "heartbeat_ms": 600_000,
@@ -46,20 +40,10 @@ _DEFAULTS: dict = {
     # Test-shaped: well above cmd_timeout_ms so a test can exercise the clamp both ways.
     "execute_js_max_timeout_ms": 30_000,
     "snapshot_timeout_ms": 2_000,
-    "lease_ttl_ms": 600_000,
     "state_fresh_ms": 3_000_000,
     # horizons / windows
-    "restore_exemption_min": 120,
-    "incomplete_after_min": 15,
-    "self_nav_limit": 10,
-    "quarantine_ttl_min": 1440,
-    "actions_retention_days": 90,
     "js_audit_retention_days": 730,
-    # The plan-size brake (§7). Test-shaped: high enough that ordinary fixtures never
-    # trip it; a test that exercises the threshold passes its own value.
-    "max_actions_per_pass": 20,
-    # identity / misc
-    "main_instance_id": "main",
+    # misc
     "log_level": "INFO",
     "enroll_window_min": 10,
     "enroll_preauth_max": 128,
@@ -69,14 +53,6 @@ _DEFAULTS: dict = {
     # cares about the revision passes its own.
     "build_revision": "unknown",
 }
-
-# Parked far beyond any test's lifetime. ``src.app._curator_driver`` sleeps this long
-# before running a REAL pass; a test that blocks past it (a socket wait that never
-# arrives, a slow machine) otherwise gets a live curator pass executing underneath it,
-# against its own database, mid-assertion. A test that genuinely exercises the interval
-# passes its own value.
-PARKED_PASS_INTERVAL_MIN = 100_000
-
 
 def make_settings(tmp_path=None, **over) -> SimpleNamespace:
     """The full settings surface, rooted at ``tmp_path``; ``**over`` wins.
@@ -89,15 +65,13 @@ def make_settings(tmp_path=None, **over) -> SimpleNamespace:
       so there is no second copy of the module).
 
     ``tmp_path=None`` is for the tests that never build an app (they call functions
-    directly and open their own ``Database``): ``db_path`` / ``backup_dir`` are then left
-    OFF the object entirely, so touching one raises a named ``AttributeError`` instead of
-    quietly pointing at ``"None/curator.db"``.
+    directly and open their own ``Database``): ``db_path`` is then left OFF the object
+    entirely, so touching it raises a named ``AttributeError`` instead of quietly pointing
+    at ``"None/curator.db"``.
     """
     values = dict(_DEFAULTS)
     if tmp_path is not None:
         values["db_path"] = str(tmp_path / "curator.db")
-        values["backup_dir"] = str(tmp_path / "backups")
-    values["pass_interval_min"] = PARKED_PASS_INTERVAL_MIN
     values.update(over)
     return SimpleNamespace(**values)
 
@@ -173,9 +147,8 @@ def approve_instance(db_path, instance_id, *, status="active", secret_hash=None)
 
 
 # --- bounded socket waits ----------------------------------------------------
-# TestClient's ``receive_json`` blocks FOREVER, and a hang past ``PASS_INTERVAL_MIN``
-# lets the app's real periodic curator driver run a live pass inside the test. Every wait
-# for a frame goes through this helper so a missing frame fails fast and says so.
+# TestClient's ``receive_json`` blocks FOREVER. Every wait for a frame goes through this
+# helper so a missing frame fails fast and says so.
 _RECV_TIMEOUT_S = 5.0
 
 

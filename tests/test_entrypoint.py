@@ -71,17 +71,15 @@ def test_entrypoint_is_valid_sh():
 
 
 # --------------------------------------------------------------------------- #
-# The payload command still runs, and BACKUP_DIR is still prepared
+# The payload command runs
 # --------------------------------------------------------------------------- #
-def test_execs_the_payload_and_creates_backup_dir(tmp_path):
-    backups = tmp_path / "data" / "backups"
+def test_execs_the_payload(tmp_path):
     bin_dir = _stub_bin(tmp_path, "0")
     res = subprocess.run(
         ["sh", str(ENTRYPOINT), "sh", "-c", "echo PAYLOAD-RAN"],
         env={
             "PATH": f"{bin_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
             "HOME": str(tmp_path),
-            "BACKUP_DIR": str(backups),
         },
         capture_output=True,
         text=True,
@@ -91,7 +89,6 @@ def test_execs_the_payload_and_creates_backup_dir(tmp_path):
     # Reddens if the setup exits instead of falling through to the exec: the container
     # would start without ever running the app.
     assert "PAYLOAD-RAN" in res.stdout
-    assert backups.is_dir()
 
 
 # --------------------------------------------------------------------------- #

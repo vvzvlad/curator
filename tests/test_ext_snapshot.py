@@ -12,7 +12,7 @@ from src.ext.snapshot import apply_snapshot
 
 
 async def _make_db(tmp_path):
-    db = Database(str(tmp_path / "curator.db"), str(tmp_path / "backups"))
+    db = Database(str(tmp_path / "curator.db"))
     await db.open()
     assert not db.degraded
     return db
@@ -71,7 +71,7 @@ async def test_snapshot_before_open_tab_does_not_delete_the_copy(tmp_path):
         base = 1_000_000
         epoch = await _register(db, "i", "s", base)
 
-        # A phase-A copy inserted AFTER the request went out: updated_at = base.
+        # A relocate_tab copy inserted AFTER the request went out: updated_at = base.
         await db.write(
             lambda c: c.execute(
                 "INSERT INTO tabs (instance_id, tab_id, window_id, opened_at, "
@@ -140,7 +140,7 @@ async def test_snapshot_upserts_over_a_preexisting_row(tmp_path):
         base = 3_000_000
         epoch = await _register(db, "i", "s", base)
 
-        # Simulate a phase-A copy row already present for tab_id 1.
+        # Simulate a relocate_tab copy row already present for tab_id 1.
         await db.write(
             lambda c: c.execute(
                 "INSERT INTO tabs (instance_id, tab_id, window_id, title, "
@@ -175,7 +175,7 @@ async def test_snapshot_upserts_over_a_preexisting_row(tmp_path):
 async def test_malformed_ages_and_windows_do_not_abort(tmp_path):
     # Non-numeric ages coerce to 0 (fresh); a bad/duplicate window is skipped.
     # Without this, int("x") / a NOT-NULL / a PK collision aborts apply_snapshot
-    # and drops the instance out of curation.
+    # and leaves the instance's mirror unrefreshed.
     db = await _make_db(tmp_path)
     try:
         base = 7_000_000
@@ -234,7 +234,7 @@ async def test_stale_epoch_snapshot_is_discarded(tmp_path):
 # --- malformed tabId is skipped, not fatal ----------------------------------
 async def test_invalid_tab_id_is_skipped_not_fatal(tmp_path):
     # A tab with a missing/non-int tabId must be skipped, not abort the whole
-    # transaction (which would knock the instance out of curation). Valid tabs in
+    # transaction (which would leave the instance's mirror unrefreshed). Valid tabs in
     # the same snapshot still apply.
     db = await _make_db(tmp_path)
     try:
@@ -254,9 +254,9 @@ async def test_snapshot_session_id_obeys_the_same_rule_as_hello(tmp_path):
     """``instances.session_id`` has TWO writers; the invariant must bind both.
 
     The hello path refuses a non-str / >200-char ``sessionId`` outright, on the grounds
-    that the mirror compares the value VERBATIM (a relocation stays live only while both
-    endpoints' sessions match), so it may never be truncated or coerced. That is a claim
-    about the COLUMN, and `apply_snapshot` rewrites the very same column on every pass.
+    that the mirror compares the value VERBATIM (the agent hands it back as
+    ``expected_session``), so it may never be truncated or coerced. That is a claim
+    about the COLUMN, and `apply_snapshot` rewrites the very same column on every snapshot.
 
     Here the frame is already authenticated and there is no socket to reject from inside a
     write transaction, so an unusable value is SKIPPED (the rule the tab/window loops
@@ -314,7 +314,7 @@ async def test_snapshot_session_id_obeys_the_same_rule_as_hello(tmp_path):
 async def test_snapshot_focused_window_id_is_not_fatal_when_malformed(tmp_path):
     # focused_window_id is an INTEGER column. A dict/list reaches sqlite3 as a parameter it
     # cannot adapt and raises InterfaceError INSIDE the write — aborting the whole snapshot
-    # and dropping a live instance out of curation until it reconnects, which is exactly
+    # and leaving a live instance's mirror unrefreshed until it reconnects, which is exactly
     # the failure mode the tab/window loops are written to avoid. Unusable => NULL.
     db = await _make_db(tmp_path)
     try:

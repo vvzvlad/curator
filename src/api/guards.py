@@ -7,21 +7,11 @@
   ``Caller("instance", id)``. Anything else is a flat 401; a DB failure during the
   instance lookup is a 503, never a silent pass (revocation must act instantly, so the
   resolution is NOT cached).
-* :func:`require_metrics_token` — the SEPARATE Bearer ``METRICS_TOKEN`` check for
-  ``/metrics`` only (§12: the scrape credential lives in git plaintext, so it must
-  never be able to touch anything but ``/metrics``; it must NOT accept ``ADMIN_TOKEN``
-  or a per-instance secret).
 * :func:`require_operational` — 503 while the DB is in degraded mode (a migration
   failure means the schema cannot be trusted for authoritative writes). ``/healthz``
   deliberately does NOT call it: liveness must stay green so an orchestrator keeps
   routing to the container (§12).
-* :func:`require_not_paused` — 423 while the emergency stop is armed (§7), with
-  the ``force=True`` exception reserved for the human's own buttons.
-* :func:`read_force_body` — the optional-JSON-body reader those endpoints use to see
-  ``{"force": true}`` before the gate runs.
-
-Every 401 here increments the process-memory ``curator_auth_rejections_total``
-counter (§12) via :mod:`src.api.auth_metrics` — a leaf module, so no import cycle.
+* :func:`read_json_body` — the optional-JSON-object body reader.
 
 Kept in their own module (no import of ``src.app``) so both the app factory and
 the endpoint modules can import them without a cycle.
@@ -36,8 +26,6 @@ from urllib.parse import urlsplit
 
 from starlette.exceptions import HTTPException
 from starlette.requests import Request
-
-from src.api.auth_metrics import auth_rejections
 
 # Upper bound on a raw instance secret presented as an /api Bearer (mirrors the /ext
 # _MAX_SECRET): a real secret is 64 hex chars, so 128 is generous; an oversized token is
@@ -75,30 +63,15 @@ def _bearer_token(request: Request) -> str | None:
 class Caller:
     """Who authenticated an ``/api/*`` request (§4).
 
-    ``kind='admin'`` is the human at the startpage OR the MCP agent, both bearing
-    ADMIN_TOKEN; ``instance_id`` is None. ``kind='instance'`` is a curated browser
-    instance authenticating with its own RAW secret (the /ext hello credential), which
+    ``kind='admin'`` is the human at the console OR the MCP agent, both bearing
+    ADMIN_TOKEN; ``instance_id`` is None. ``kind='instance'`` is a browser instance
+    authenticating with its own RAW secret (the /ext hello credential), which
     the server hashes and matches; ``instance_id`` is the server-assigned id that secret
     resolved to.
     """
 
     kind: Literal["instance", "admin"]
     instance_id: str | None = None
-
-
-def initiator_for(caller: Caller) -> str:
-    """Map an ``/api/*`` caller to the ``initiator`` it writes (§5).
-
-    An instance caller is the human at the startpage → ``'user'`` (§7's forced-button
-    initiator). An admin caller is an ADMIN_TOKEN-authenticated ``/api/*`` write →
-    ``'admin'`` (distinct from ``'mcp'``, the MCP transport, and ``'curator'``, the
-    autonomous pass). TWO journals take the value: the mutating force-verbs (restore, undo,
-    merge_windows) write it to ``actions.initiator``, and ``POST /api/enroll/window``
-    (:mod:`src.api.enroll`) writes it to ``admin_audit.initiator``, where it is the one
-    signal telling a window armed from a browser apart from one armed in the console.
-    ``/api/focus`` still writes nothing.
-    """
-    return "user" if caller.kind == "instance" else "admin"
 
 
 async def require_api_caller(request: Request) -> Caller:
@@ -120,11 +93,10 @@ async def require_api_caller(request: Request) -> Caller:
        instant, so the secret is resolved on every request.
 
     The result is stored on ``request.state.caller`` AND returned (callers may use
-    either); the four force-verbs and the mutating verbs read ``.kind`` off it.
+    either); the callers read ``.kind`` off it.
     """
     token = _bearer_token(request)
     if token is None:
-        auth_rejections.incr("api_token")
         raise HTTPException(status_code=401, detail="missing or invalid bearer token")
 
     # (2) ADMIN first — constant-time compare, no DB.
@@ -138,7 +110,6 @@ async def require_api_caller(request: Request) -> Caller:
     # hostile Authorization header cannot make the server hash a multi-MB string
     # (symmetric with the /ext hello + enroll caps); an oversized token matches nothing.
     if len(token) > _MAX_INSTANCE_SECRET:
-        auth_rejections.incr("api_token")
         raise HTTPException(status_code=401, detail="missing or invalid bearer token")
     from src.db.queries import resolve_secret
 
@@ -157,7 +128,6 @@ async def require_api_caller(request: Request) -> Caller:
         return caller
 
     # No admin match and no active instance (unknown / revoked / pending secret) → 401.
-    auth_rejections.incr("api_token")
     raise HTTPException(status_code=401, detail="missing or invalid bearer token")
 
 
@@ -194,18 +164,6 @@ def require_same_origin(request: Request) -> None:
     if origin and host and urlsplit(origin).netloc == host:
         return
     raise HTTPException(status_code=403, detail="cross-origin request refused")
-
-
-def require_metrics_token(request: Request) -> None:
-    """Enforce ``Authorization: Bearer <METRICS_TOKEN>`` for ``/metrics``; 401 otherwise.
-
-    A SEPARATE token (§12): the scrape credential lives in git plaintext, so it must
-    open ``/metrics`` and nothing else. Compared ONLY against ``metrics_token``, so a
-    valid ``ADMIN_TOKEN`` (or a per-instance secret) is rejected here.
-    """
-    if not _bearer_ok(request, request.app.state.settings.metrics_token):
-        auth_rejections.incr("metrics_token")
-        raise HTTPException(status_code=401, detail="missing or invalid bearer token")
 
 
 def require_operational(request: Request) -> None:
@@ -293,12 +251,10 @@ def _too_large() -> HTTPException:
     return HTTPException(status_code=413, detail="request body too large")
 
 
-async def read_force_body(request: Request) -> dict:
+async def read_json_body(request: Request) -> dict:
     """Parse an OPTIONAL JSON-object request body; ``{}`` when there is none.
 
-    Exists so the pause gate can see ``{"force": true}`` BEFORE it decides (§7). A
-    present-but-malformed / non-object body is a flat 400 — the same shape the
-    endpoints that already parse a body use, so nothing changes for them.
+    A present-but-malformed / non-object body is a flat 400.
     """
     if not await request.body():
         return {}
@@ -309,56 +265,3 @@ async def read_force_body(request: Request) -> dict:
     if not isinstance(data, dict):
         raise HTTPException(status_code=400, detail="request body must be a JSON object")
     return data
-
-
-async def require_not_paused(request: Request, *, force: bool = False) -> None:
-    """Refuse a mutating ``/api/*`` verb while the emergency stop is armed (§7).
-
-    Mirrors :func:`require_operational` but for the "kill switch": a stopped
-    curator silences ALL automation, not just the pass, so every mutating verb answers
-    ``stopped {since}`` (§7 "Стоп глушит всю автоматику, а не только проход").
-    Applied to every mutating
-    ``/api/*`` route EXCEPT the stop/start verbs (``POST``/``DELETE /api/pause`` — else
-    an agent that stopped by MCP could never lift it) and ``/api/run_pass`` (its own
-    dry_run/confirm/stop logic lives in the runner). Reads ``curator_stopped_at`` from
-    the DB — hence ``async`` — and raises **423 Locked** with a structured
-    ``{"error": "stopped", "since": <ms>}`` body (rendered by the app's dict-detail
-    exception handler). 423 (the automation is locked) is used consistently for the
-    stop gate; the MCP path returns the parallel ``ToolError("stopped", …)``.
-
-    ``force`` is §7's ONE exception: «Исключение — собственные кнопки человека, и то с
-    явным ``force:true``, который пишется в ``actions`` как ``initiator=user``». The
-    caller passes it ONLY for a verb that IS a button on the startpage, read from the
-    request body via :func:`read_force_body`. Under §4 the startpage human
-    authenticates with the INSTANCE secret, so the caller ANDs ``force`` with
-    ``caller.kind == "instance"``: an admin/agent bearing ADMIN_TOKEN never crosses the
-    pause with ``{"force": true}`` (else it would bypass §7's kill-switch outside MCP).
-    Those four force-verbs:
-
-    * ``POST /api/focus`` — jump to a tab (§10),
-    * ``POST /api/actions/:id/restore`` — bring a taken tab back (§10),
-    * ``POST /api/passes/:id/undo`` — roll a pass back (§10),
-    * ``POST /api/instances/:id/merge_windows`` — §9's «Кнопка "слить окна сейчас" на
-      стартпейдже», kept explicitly as a human button «для случая, когда ждать час не
-      хочется».
-
-    It is deliberately NOT wired into rules CRUD, ``/api/rules/:id/reset``, quick-links
-    or ``/api/exemptions`` (policy edits, not buttons), and NOT into any MCP tool: an
-    agent is not a human at the keyboard, and a paused system exists precisely to stop
-    the MCP caller (§7/§12).
-
-    §7 adds that a forced action «пишется в `actions` как `initiator=user`». That applies
-    to the verbs which MUTATE the world — restore, undo and merge_windows each write
-    their row as ``initiator='user'`` and mark ``detail`` (``restore:force``,
-    ``undo_close:force``, ``{"force": true}``) so a forced action is tellable apart in the
-    archive without a new column. ``/api/focus`` writes NOTHING: it moves and closes
-    nothing, and ``actions`` is the journal of what the curator DID to tabs.
-    """
-    # Leaf import (no import cycle): pause.py never imports the api package.
-    from src.curator.pause import read_stopped_at
-
-    since = await request.app.state.db.read(read_stopped_at)
-    if since is not None:
-        if force:
-            return
-        raise HTTPException(status_code=423, detail={"error": "stopped", "since": since})

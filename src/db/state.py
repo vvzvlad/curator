@@ -1,20 +1,14 @@
-"""Read the ``StateResponse`` mirror for ``GET /api/state`` (§10).
+"""Read the tabs/windows/instances mirror for the MCP reads (§11).
 
-Pure synchronous ``fn(conn)`` bodies runnable from ``Database.read``. The endpoint
-returns this straight from the mirror IMMEDIATELY and (separately) kicks a
-background single-flight snapshot refresh — this module never does I/O or awaits. Every SELECT is static and parameter-free; the shape mirrors
-§10's ``StateResponse`` exactly.
+Pure synchronous ``fn(conn)`` bodies runnable from ``Database.read`` — this module never
+does I/O or awaits.
 """
 
 from __future__ import annotations
 
-import json
 import sqlite3
 
-from src.curator.pause import RESUME_PENDING_KEY, read_stopped_at
-
-# Column lists kept next to their SELECTs so the JSON shape and the SQL never drift
-# from §10's StateResponse.
+# Column lists kept next to their SELECTs so the JSON shape and the SQL never drift.
 _INSTANCE_COLUMNS = (
     "id",
     "connected",
@@ -30,7 +24,6 @@ _TAB_COLUMNS = (
     "window_id",
     "url",
     "title",
-    "fav_icon_url",
     "pinned",
     "active",
     "audible",
@@ -39,11 +32,9 @@ _TAB_COLUMNS = (
 )
 
 
-# The curated fleet is the ACTIVE fleet (§6), the same filter as
-# ``rules.access.known_instance_ids``, ``rules.preview.load_preview_input`` and
-# ``/metrics``. A revoked instance's socket is closed and its mirror never refreshes, so
-# the startpage would show it "offline" forever. Retired instances are listed in
-# ``/admin/instances``, which shows every status.
+# The fleet is the ACTIVE fleet (§6). A revoked instance's socket is closed and its
+# mirror never refreshes, so it would read "offline" forever. Retired instances are
+# listed in ``/admin/instances``, which shows every status.
 _ACTIVE_ONLY = "WHERE status = 'active'"
 
 
@@ -74,15 +65,10 @@ def _read_tabs(
     window_id: int | None = None,
     url_contains: str | None = None,
 ) -> list[dict]:
-    """Read the tabs mirror (§10), optionally narrowed by the MCP filters.
+    """Read the tabs mirror, optionally narrowed by the MCP filters.
 
-    ``_TAB_COLUMNS`` stays the canonical SQL selection (``fav_icon_url`` included) so
-    ``build_state`` / ``GET /api/state`` are byte-identical — the MCP adapter drops the
-    favicon over the ROWS, not by changing this SQL surface.
-
-    The three filter params are ALL optional (default ``None``): this reader is shared
-    with ``build_state``, which calls it with no arguments, so a required param would
-    break ``/api/state``. When given they intersect (AND):
+    The three filter params are ALL optional (default ``None``). When given they
+    intersect (AND):
 
     * ``instance``      — exact ``instance_id`` match.
     * ``window_id``     — exact ``window_id`` match. The tabs/windows key is
@@ -93,9 +79,8 @@ def _read_tabs(
     """
     conn.row_factory = sqlite3.Row
     # Tabs follow their instance through the SAME filter. Nothing ever deletes a revoked
-    # instance's tabs (``apply_snapshot`` is the only writer and it needs a live socket),
-    # so leaving them in would render a phantom group on the startpage — full of tabs
-    # whose "jump" can only fail. One rule, applied to the whole StateResponse.
+    # instance's tabs (``apply_snapshot`` needs a live socket), so leaving them in would
+    # list tabs that no verb can reach.
     clauses = ["instance_id IN (SELECT id FROM instances WHERE status = 'active')"]
     args: list = []
     if instance is not None:
@@ -122,7 +107,6 @@ def _read_tabs(
             "window_id": r["window_id"],
             "url": r["url"],
             "title": r["title"],
-            "fav_icon_url": r["fav_icon_url"],
             "pinned": bool(r["pinned"]),
             "active": bool(r["active"]),
             "audible": bool(r["audible"]),
@@ -174,11 +158,9 @@ def _read_windows(conn: sqlite3.Connection) -> list[dict]:
 def _read_active_sessions(conn: sqlite3.Connection) -> dict[str, str | None]:
     """``{instance_id: session_id}`` for every ACTIVE instance ("session epoch").
 
-    Kept OFF :func:`_read_instances` on purpose: the MCP freshness envelope stamps
-    ``session_id`` next to each instance so an agent can echo it back as
-    ``expected_session``, but the §10 ``StateResponse`` shape (``_read_instances``)
-    stays byte-identical. ``session_id`` may be NULL for an instance that never sent a
-    usable hello.
+    The MCP freshness envelope stamps ``session_id`` next to each instance so an agent
+    can echo it back as ``expected_session``. ``session_id`` may be NULL for an instance
+    that never sent a usable hello.
     """
     conn.row_factory = sqlite3.Row
     rows = conn.execute(
@@ -196,10 +178,6 @@ def _read_capabilities(conn: sqlite3.Connection) -> dict[str, dict]:
     ``allow_execute_js`` is the SINGLE JS & Debugger gate (it gates execute_js AND the
     chrome.debugger path).
 
-    A separate reader for the same reason as :func:`_read_active_sessions`: the §10
-    ``StateResponse`` shape (:func:`_read_instances`) must stay byte-identical, so a field
-    that only the MCP envelope wants does not go into that projection.
-
     ``ext_version`` may be NULL for an instance that has not said hello since the column
     landed — genuinely "it has not told us", which is not the same as a version.
     """
@@ -215,112 +193,3 @@ def _read_capabilities(conn: sqlite3.Connection) -> dict[str, dict]:
         }
         for r in rows
     }
-
-
-def _read_quick_links(conn: sqlite3.Connection) -> list[dict]:
-    conn.row_factory = sqlite3.Row
-    rows = conn.execute(
-        "SELECT id, url, title, position FROM quick_links ORDER BY position, id"
-    ).fetchall()
-    return [
-        {"id": r["id"], "url": r["url"], "title": r["title"], "position": r["position"]}
-        for r in rows
-    ]
-
-
-def _read_last_pass(conn: sqlite3.Connection) -> tuple[int | None, bool | None]:
-    """``(last_pass_at, last_pass_ok)`` from the ``passes`` table (§12: pass facts
-    come from ``passes``, never from process memory or ``max(actions.ts)``).
-
-    The most recent pass by ``started_at``; ``last_pass_at`` prefers ``finished_at``
-    (a finished pass) and falls back to ``started_at`` (one still running / killed).
-    ``last_pass_ok`` is NULL until the pass finished.
-    """
-    row = conn.execute(
-        "SELECT started_at, finished_at, ok FROM passes "
-        "ORDER BY started_at DESC LIMIT 1"
-    ).fetchone()
-    if row is None:
-        return (None, None)
-    started_at, finished_at, ok = row[0], row[1], row[2]
-    last_at = finished_at if finished_at is not None else started_at
-    last_ok = None if ok is None else bool(ok)
-    return (last_at, last_ok)
-
-
-def _read_rule_counts(conn: sqlite3.Connection) -> tuple[int, int]:
-    """``(rules_total, rules_invalid)`` — the §10/§12 pair; invalid rules are
-    excluded from matching but still counted (an orphaned target is invalid)."""
-    total = int(conn.execute("SELECT COUNT(*) FROM rules").fetchone()[0])
-    invalid = int(
-        conn.execute("SELECT COUNT(*) FROM rules WHERE invalid = 1").fetchone()[0]
-    )
-    return (total, invalid)
-
-
-def _parse_pending_plan(raw) -> dict | None:
-    """The deferred pass plan the runner stashed in ``settings.resume_pending``.
-
-    The runner writes ``json.dumps({"since": <ms>, "plan": {...}})`` — the plan of the
-    over-threshold pass that armed the latch (§7, MAX_ACTIONS_PER_PASS), refreshed by
-    every subsequent pass. Reducing it to a bare boolean, as ``resume_pending`` does,
-    throws away exactly the thing §7 says the human confirms the burst BY: «план …
-    выводится в статус-полосу», so the click is informed rather than blind. Returned
-    VERBATIM as parsed (``{"since": …, "plan": {relocations, closures, deferred, total,
-    threshold, examples…}}``) so no field is lost on the way to the status row.
-
-    Anything unparseable / non-object => ``None``: a malformed latch must degrade to
-    "no plan to show", never to a 500 on every ``/api/state``.
-    """
-    if not raw:
-        return None
-    try:
-        parsed = json.loads(raw)
-    except (TypeError, ValueError):
-        return None
-    return parsed if isinstance(parsed, dict) else None
-
-
-def build_state(conn: sqlite3.Connection, server_now: int) -> dict:
-    """Assemble the full ``StateResponse`` (§10) from the mirror in ONE reader
-    connection. ``server_now`` is stamped by the caller (server clock)."""
-    last_pass_at, last_pass_ok = _read_last_pass(conn)
-    rules_total, rules_invalid = _read_rule_counts(conn)
-    # Stop visibility (§7 "видимость обязательна"): the startpage renders a "stopped
-    # since" row from ``stopped_at`` (null = running — the stop is indefinite, there is
-    # no deadline to count down), and the over-threshold ``resume_pending`` latch rides
-    # along next to it so the click is informed.
-    resume_row = conn.execute(
-        "SELECT value FROM settings WHERE key = ?", (RESUME_PENDING_KEY,)
-    ).fetchone()
-    resume_raw = resume_row[0] if resume_row is not None else None
-    return {
-        "server_now": server_now,
-        "last_pass_at": last_pass_at,
-        "last_pass_ok": last_pass_ok,
-        "rules_total": rules_total,
-        "rules_invalid": rules_invalid,
-        "stopped_at": read_stopped_at(conn),
-        # The boolean stays EXACTLY as it was (clients are built on it); the plan is a
-        # new, additive field next to it.
-        "resume_pending": bool(resume_raw),
-        "pending_plan": _parse_pending_plan(resume_raw),
-        "instances": _read_instances(conn),
-        "tabs": _read_tabs(conn),
-        "quick_links": _read_quick_links(conn),
-    }
-
-
-def connected_snapshot_ages(conn: sqlite3.Connection) -> dict[str, int | None]:
-    """``{instance_id: snapshot_at}`` for every ACTIVE, ``connected=1`` instance — the
-    input to the single-flight staleness decision in the endpoint (§10). ``snapshot_at``
-    may be NULL (connected, never snapshotted) → always stale.
-
-    The status filter is the same rule the rest of this module follows: refreshing the
-    mirror of an instance that is no longer curated is work whose result nothing reads.
-    """
-    conn.row_factory = sqlite3.Row
-    rows = conn.execute(
-        "SELECT id, snapshot_at FROM instances WHERE connected = 1 AND status = 'active'"
-    ).fetchall()
-    return {r["id"]: r["snapshot_at"] for r in rows}

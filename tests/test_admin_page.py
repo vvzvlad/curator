@@ -37,7 +37,7 @@ def _now_ms_for_test() -> int:
 
 def create_app_for(tmp_path, **over):
     from src.app import create_app
-    return create_app(make_settings(tmp_path, pass_interval_min=100_000, **over))
+    return create_app(make_settings(tmp_path, **over))
 
 
 def _tc(app) -> TestClient:
@@ -299,8 +299,8 @@ def test_error_detail_reaches_the_console_not_just_the_status(tmp_path):
     """A refusal carries a WRITTEN reason and the console must be able to print it.
 
     ``_http_exception`` (src/app.py) renders a dict ``detail`` as JSON and every other
-    ``detail`` as PLAIN TEXT, e.g. the MAIN-revoke refusal explains what revoking MAIN does
-    and does not do. Both ``apiSend`` and ``apiGet`` must route the body through ONE helper
+    ``detail`` as PLAIN TEXT, e.g. a revoke of an unknown id says there is no such instance.
+    Both ``apiSend`` and ``apiGet`` must route the body through ONE helper
     that reads it as text.
 
     There is no JS harness for ``templates/app.js`` (a served static asset, not a module),
@@ -309,15 +309,12 @@ def test_error_detail_reaches_the_console_not_just_the_status(tmp_path):
     calls ``res.json()`` first (which consumes the body and makes a ``res.text()`` fallback
     unreachable), or if either wrapper stops routing its refusal through the helper."""
     app = create_app_for(tmp_path)
-    db_path = str(tmp_path / "curator.db")
     with _tc(app) as client:
-        _seed_instance(db_path, "main", secret_hash=secret_hash_for("main"))
-        # Revoking MAIN without the repeated id → the 409 whose detail names the guard.
-        r = client.post("/admin/instances/main/revoke", headers=admin_headers(), json={})
-        assert r.status_code == 409
+        # Revoking an id with no row → the 404 whose detail is a plain-text sentence.
+        r = client.post("/admin/instances/ghost/revoke", headers=admin_headers(), json={})
+        assert r.status_code == 404
         assert "text/plain" in r.headers["content-type"]  # NOT JSON: no `error` field
-        assert "replacement" in r.text
-        assert "MAIN_INSTANCE_ID" in r.text
+        assert "no such instance" in r.text
 
         # The shipped console reads the body as TEXT and only then tries to parse it as
         # JSON — the order matters, res.json() consumes the body on a failed parse.
@@ -340,7 +337,6 @@ def test_error_detail_reaches_the_console_not_just_the_status(tmp_path):
         assert "JSON.parse(" in code
         assert code.index("res.text()") < code.index("JSON.parse(")
         assert "res.json()" not in code  # would consume the body before the text read
-        assert "err.status = res.status" in code  # the MAIN-revoke 409 branch reads it
 
         # BOTH wrappers report a refusal through that ONE helper, and neither keeps a
         # private copy of the extraction (a second copy is how apiGet drifted).
@@ -510,40 +506,6 @@ def test_wrong_token_login_rejected_no_cookie(tmp_path):
         assert r.status_code == 401
         assert "set-cookie" not in {k.lower() for k in r.headers}
         assert _session_value(client) is None
-
-
-def test_failed_login_counts_under_its_own_reason(tmp_path):
-    """A wrong ADMIN_TOKEN is counted APART from "no session presented".
-
-    ``admin_session`` ticks on every unauthenticated hit of the console (a browser opening
-    /admin before logging in produces one), so folding failed logins into it would make a
-    brute force on the credential unalertable. Fails if login_submit increments
-    ``admin_session`` (the bad-token counter would stop moving and the ambient one would
-    move twice).
-
-    Half (b): the anonymous page hit redirected to the login form still counts as a
-    refusal, under the AMBIENT label that carries no alert rule. Counting it as
-    ``admin_bad_token`` would push the brute-force rule toward firing on every operator
-    opening the console cold.
-    """
-    from src.api.admin_page import ADMIN_BAD_TOKEN_REASON
-    from src.api.auth_metrics import auth_rejections
-
-    app = create_app_for(tmp_path)
-    with _tc(app) as client:
-        before = auth_rejections.by_reason()
-        # (a) a wrong token at the LOGIN endpoint -> the brute-force reason.
-        assert client.post("/admin/login", json={"token": "guess"}).status_code == 401
-        mid = auth_rejections.by_reason()
-        assert mid.get(ADMIN_BAD_TOKEN_REASON, 0) == before.get(ADMIN_BAD_TOKEN_REASON, 0) + 1
-        assert mid.get("admin_session", 0) == before.get("admin_session", 0)
-
-        # (b) an ordinary unauthenticated console hit -> the ambient reason, and NOT the
-        # brute-force one (this is the noise the split exists to keep out of the alert).
-        _console_refused(client, cookies={})
-        after = auth_rejections.by_reason()
-        assert after.get("admin_session", 0) == mid.get("admin_session", 0) + 1
-        assert after.get(ADMIN_BAD_TOKEN_REASON, 0) == mid.get(ADMIN_BAD_TOKEN_REASON, 0)
 
 
 # --- pre-auth body ceiling ---------------------------------------------------

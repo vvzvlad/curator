@@ -1,7 +1,8 @@
-"""Ordered migration steps. The schema here is the canon copied verbatim from
-docs/architecture.md §4 — column names, types, defaults and primary keys must
-match §4 exactly (the version-1 schema mirrors the §4 base tables; the version-2
-enrollment delta mirrors §4's "Миграция 2 — enrollment" block). The migration
+"""Ordered migration steps. docs/architecture.md §4 is the canon of the schema the
+steps produce: column names, types, defaults and primary keys of the surviving tables
+must match §4 exactly (§4 shows them after the last step; the version-2 enrollment
+delta mirrors §4's "Миграция 2 — enrollment" block, and the tables version 9 drops
+appear in §4 only as that drop). The migration
 runner (migrations.py) applies these steps under an explicit BEGIN IMMEDIATE
 transaction each.
 
@@ -327,6 +328,24 @@ _V8_STATEMENTS: list[str] = [
     """,
 ]
 
+# --- Version 9: the service is the MCP over the tabs, plus page notes -------
+# The curator pass, the rules engine, the archive with restore/undo, the stop switch,
+# exemptions and quarantine, open_tab's leases and the startpage's quick links are gone,
+# and so are their tables. ``settings`` keeps only the enrollment window's two rows; the
+# pass lease, the stop flag, the plan latch, the clock-step note and the quick-links
+# idempotency markers are deleted with the features that wrote them. A DROP TABLE takes
+# the table's indexes with it.
+_V9_STATEMENTS: list[str] = [
+    "DROP TABLE rules",
+    "DROP TABLE actions",
+    "DROP TABLE passes",
+    "DROP TABLE quarantine",
+    "DROP TABLE exemptions",
+    "DROP TABLE quick_links",
+    "DROP TABLE tab_leases",
+    "DELETE FROM settings WHERE key NOT IN ('enroll_window_until', 'enroll_window_code')",
+]
+
 # Ordered list of steps. Append new steps with the next target_version and bump
 # MAX_VERSION; never edit a shipped step (a migrated DB has already run it).
 STEPS: list[tuple[int, list[str]]] = [
@@ -338,6 +357,7 @@ STEPS: list[tuple[int, list[str]]] = [
     (6, _V6_STATEMENTS),
     (7, _V7_STATEMENTS),
     (8, _V8_STATEMENTS),
+    (9, _V9_STATEMENTS),
 ]
 
 MAX_VERSION: int = max(target for target, _ in STEPS)

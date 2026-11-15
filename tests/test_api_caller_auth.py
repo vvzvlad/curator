@@ -6,12 +6,10 @@ Two layers:
   the ORDER guarantees that are awkward to observe end-to-end — ADMIN-first (no DB
   touch), the ``status='active'`` filter, and DB-error → 503 (never a silent pass);
 * integration tests over a real app pinning the acceptance rows: an instance secret opens
-  ``/api/state`` (acc 6), and ``/api/focus {force:true}`` crosses an armed pause ONLY for
-  the instance caller, never for ADMIN_TOKEN (acc 7).
+  ``/api/page_notes`` (acc 6), and a revoked or unknown secret does not.
 """
 
 import sqlite3
-import time
 from types import SimpleNamespace
 
 import pytest
@@ -131,54 +129,45 @@ async def test_db_error_during_resolution_is_503_never_a_pass():
 
 
 # --- integration: real app ----------------------------------------------------
-def _arm_stop(db_path, since_ms=None):
-    since = since_ms if since_ms is not None else int(time.time() * 1000)
-    conn = sqlite3.connect(db_path)
-    try:
-        conn.execute("PRAGMA busy_timeout = 5000")
-        conn.execute(
-            "INSERT INTO settings (key, value) VALUES ('curator_stopped_at', ?) "
-            "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            (str(since),),
-        )
-        conn.commit()
-    finally:
-        conn.close()
+NOTE = {"url": "https://app.test/x", "title": "X", "md": "# Notes", "count": 1}
 
 
-def test_instance_secret_and_admin_both_open_api_state(tmp_path):
-    """Acc 6: an ACTIVE instance's RAW secret opens ``GET /api/state`` (200), and so does
-    ADMIN_TOKEN. The secret is the SAME credential the client sends on /ext hello; the
-    server hashes it and matches the stored sha256."""
-    app = create_app(make_settings(tmp_path, pass_interval_min=100_000))
+def test_instance_secret_opens_api_and_admin_authenticates(tmp_path):
+    """Acc 6: an ACTIVE instance's RAW secret opens ``POST /api/page_notes`` (201). The
+    secret is the SAME credential the client sends on /ext hello; the server hashes it and
+    matches the stored sha256. ADMIN_TOKEN authenticates too — the endpoint then refuses it
+    (403, no instance to file a note under), never 401."""
+    app = create_app(make_settings(tmp_path))
     db_path = str(tmp_path / "curator.db")
     with TestClient(app) as client:
         approve_instance(db_path, "i1")  # active row storing sha256(secret_for('i1'))
-        assert client.get(
-            "/api/state", headers=instance_headers(secret_for("i1"))
-        ).status_code == 200
-        assert client.get("/api/state", headers=admin_headers()).status_code == 200
+        assert client.post(
+            "/api/page_notes", json=NOTE, headers=instance_headers(secret_for("i1"))
+        ).status_code == 201
+        assert client.post(
+            "/api/page_notes", json=NOTE, headers=admin_headers()
+        ).status_code == 403
 
 
 def test_revoked_and_unknown_secret_rejected_on_api(tmp_path):
     """A revoked instance's secret and a wholly unknown token are both 401 on ``/api/*``
     (revocation acts instantly — no caching)."""
-    app = create_app(make_settings(tmp_path, pass_interval_min=100_000))
+    app = create_app(make_settings(tmp_path))
     db_path = str(tmp_path / "curator.db")
     with TestClient(app) as client:
         approve_instance(db_path, "gone", status="revoked")
-        assert client.get(
-            "/api/state", headers=instance_headers(secret_for("gone"))
+        assert client.post(
+            "/api/page_notes", json=NOTE, headers=instance_headers(secret_for("gone"))
         ).status_code == 401
-        assert client.get(
-            "/api/state", headers=instance_headers("deadbeef-never-seen")
+        assert client.post(
+            "/api/page_notes", json=NOTE, headers=instance_headers("deadbeef-never-seen")
         ).status_code == 401
 
 
-def test_db_error_makes_api_state_503_not_401(tmp_path):
+def test_db_error_makes_api_503_not_401(tmp_path):
     """A DB-read failure inside ``require_api_caller`` surfaces as 503 through the real
-    endpoint — never 401 (which would leak "unknown") nor 200 (a silent pass)."""
-    app = create_app(make_settings(tmp_path, pass_interval_min=100_000))
+    endpoint — never 401 (which would leak "unknown") nor a silent pass."""
+    app = create_app(make_settings(tmp_path))
     with TestClient(app) as client:
         def _raise(_fn):
             raise sqlite3.OperationalError("simulated DB outage")
@@ -188,34 +177,7 @@ def test_db_error_makes_api_state_503_not_401(tmp_path):
             _raise(fn)
 
         client.app.state.db.read = _read
-        resp = client.get(
-            "/api/state", headers=instance_headers("any-non-admin-token")
+        resp = client.post(
+            "/api/page_notes", json=NOTE, headers=instance_headers("any-non-admin-token")
         )
         assert resp.status_code == 503
-
-
-def test_focus_force_crosses_pause_only_for_instance_not_admin(tmp_path):
-    """Acc 7: at an armed stop, ``POST /api/focus {force:true}`` is 423 for an ADMIN_TOKEN
-    caller (an agent must not bypass §7 outside MCP) but crosses the gate for the instance
-    caller (the human); it then fails on its own merits (no live socket -> 502), which
-    proves the stop did not decide."""
-    app = create_app(make_settings(tmp_path, pass_interval_min=100_000))
-    db_path = str(tmp_path / "curator.db")
-    with TestClient(app) as client:
-        approve_instance(db_path, "main")
-        _arm_stop(db_path)
-
-        # Admin's force:true is refused by the stop.
-        admin_resp = client.post(
-            "/api/focus", headers=admin_headers(),
-            json={"instance": "main", "tabId": 1, "force": True},
-        )
-        assert admin_resp.status_code == 423
-        assert admin_resp.json()["error"] == "stopped"
-
-        # The instance caller crosses the gate; with no live socket it 502s, NOT 423.
-        inst_resp = client.post(
-            "/api/focus", headers=instance_headers(secret_for("main")),
-            json={"instance": "main", "tabId": 1, "force": True},
-        )
-        assert inst_resp.status_code != 423

@@ -1,8 +1,8 @@
 """Synchronous ``fn(conn)`` bodies for the runtime ``settings`` table.
 
 The ``settings`` table holds RUNTIME state, not config (§4): unlike ENV knobs
-in :mod:`src.settings`, these rows are mutable while the service runs. Callers
-(e.g. pause/resume) store their own keyed state through the generic helpers
+in :mod:`src.settings`, these rows are mutable while the service runs. The enrollment
+window (:mod:`src.curator.enroll`) stores its keyed state through the generic helpers
 below.
 
 Each function runs inside one ``Database.write`` / ``Database.read`` call (no

@@ -1,17 +1,10 @@
 import sqlite3
 import threading
 
-from pathlib import Path
-
 import pytest
 
 from src.db.migrations import migrate
 from src.db.schema import MAX_VERSION, STEPS
-
-
-def _count_backups(backups_dir):
-    p = Path(backups_dir)
-    return len(list(p.glob("curator-*.db"))) if p.exists() else 0
 
 
 def _open(path):
@@ -40,32 +33,34 @@ def _index_list(conn, table):
     return {r[1]: r[2] for r in conn.execute(f"PRAGMA index_list({table})").fetchall()}
 
 
-def _migrate_to_v1_only(conn, db, backups):
+def _migrate_to_v1_only(conn):
     """Bring a fresh DB to version 1 only (the pre-enrollment schema)."""
-    r = migrate(conn, db, backups, steps=[STEPS[0]], max_version=1)
+    r = migrate(conn, steps=[STEPS[0]], max_version=1)
     assert r.ok and _version(conn) == 1
     return r
 
 
 EXPECTED_TABLES = {
-    "instances", "tabs", "windows", "rules", "actions", "passes",
-    "js_audit", "quarantine", "exemptions", "quick_links", "settings",
+    "instances", "tabs", "windows", "js_audit", "settings", "admin_audit", "page_notes",
+}
+# Dropped by step 9 together with the features that used them.
+REMOVED_TABLES = {
+    "rules", "actions", "passes", "quarantine", "exemptions", "quick_links", "tab_leases",
 }
 
 
 def test_migrate_from_empty_then_idempotent(tmp_path):
     db = str(tmp_path / "curator.db")
-    backups = str(tmp_path / "backups")
-
     conn = _open(db)
     try:
-        result = migrate(conn, db, backups)
+        result = migrate(conn)
         assert result.ok and not result.degraded
         assert result.final_version == MAX_VERSION
         assert EXPECTED_TABLES <= _tables(conn)
+        assert not (REMOVED_TABLES & _tables(conn))
 
         # Second run is a pure no-op: version unchanged, no error, tables intact.
-        result2 = migrate(conn, db, backups)
+        result2 = migrate(conn)
         assert result2.ok and not result2.degraded
         assert result2.final_version == MAX_VERSION
         assert EXPECTED_TABLES <= _tables(conn)
@@ -77,7 +72,6 @@ def test_concurrent_runners_no_duplicate_column(tmp_path):
     # The rolling-redeploy scenario: two runners hit the same file at once and
     # neither may crash on "duplicate column".
     db = str(tmp_path / "curator.db")
-    backups = str(tmp_path / "backups")
     # Materialize the file so both connections open the same DB.
     sqlite3.connect(db).close()
 
@@ -88,7 +82,7 @@ def test_concurrent_runners_no_duplicate_column(tmp_path):
         conn = _open(db)
         try:
             barrier.wait()
-            results[name] = migrate(conn, db, backups)
+            results[name] = migrate(conn)
         finally:
             conn.close()
 
@@ -111,54 +105,15 @@ def test_concurrent_runners_no_duplicate_column(tmp_path):
         conn.close()
 
 
-def test_no_safety_copy_when_nothing_to_migrate(tmp_path):
-    # A fresh DB (version 0) has no schema to protect, and an already-migrated DB
-    # (version == MAX) applies no step — neither must run a per-boot VACUUM INTO,
-    # which would delay /healthz behind Traefik and evict nightly copies.
-    db = str(tmp_path / "curator.db")
-    backups = str(tmp_path / "backups")
-    conn = _open(db)
-    try:
-        migrate(conn, db, backups)  # 0 -> MAX: no copy (version-0, nothing to protect)
-        assert _count_backups(backups) == 0
-        # Restart a stable, already-migrated DB several times: still no copies.
-        migrate(conn, db, backups)
-        migrate(conn, db, backups)
-        assert _count_backups(backups) == 0
-    finally:
-        conn.close()
-
-
-def test_safety_copy_taken_when_a_step_is_pending(tmp_path):
-    # An existing schema with a pending step MUST get a pre-migration safety copy.
-    # The synthetic pending step targets MAX_VERSION+1 so this test keeps meaning as real
-    # steps are appended.
-    db = str(tmp_path / "curator.db")
-    backups = str(tmp_path / "backups")
-    next_version = MAX_VERSION + 1
-    conn = _open(db)
-    try:
-        migrate(conn, db, backups)  # bring to MAX_VERSION, no copy yet
-        assert _count_backups(backups) == 0
-        extended = list(STEPS) + [(next_version, ["CREATE TABLE extra (x INTEGER)"])]
-        result = migrate(conn, db, backups, steps=extended, max_version=next_version)
-        assert result.ok and result.final_version == next_version
-        assert _count_backups(backups) == 1  # copy taken before applying the pending step
-    finally:
-        conn.close()
-
-
 def test_version_ahead_is_degraded(tmp_path):
     db = str(tmp_path / "curator.db")
-    backups = str(tmp_path / "backups")
-
     seed = _open(db)
     seed.execute(f"PRAGMA user_version = {MAX_VERSION + 1}")
     seed.close()
 
     conn = _open(db)
     try:
-        result = migrate(conn, db, backups)
+        result = migrate(conn)
         assert result.degraded and not result.ok
         assert result.final_version == MAX_VERSION + 1
         # Schema untouched — no tables were created.
@@ -172,10 +127,9 @@ def test_migrate_creates_enrollment_schema(tmp_path):
     # After a full migrate the surviving enrollment objects exist and the version tracks
     # MAX_VERSION.
     db = str(tmp_path / "curator.db")
-    backups = str(tmp_path / "backups")
     conn = _open(db)
     try:
-        result = migrate(conn, db, backups)
+        result = migrate(conn)
         assert result.ok and not result.degraded
         # PRAGMA user_version tracks MAX_VERSION, not a literal: step versions move when a
         # step is appended. What this test is ABOUT is the objects below.
@@ -207,15 +161,14 @@ def test_migrate_creates_enrollment_schema(tmp_path):
 
 def test_pre_migration_instance_becomes_revoked(tmp_path):
     # A row that existed before enrollment (secret_hash IS NULL) is migrated to
-    # 'revoked' — after the upgrade even MAIN needs an explicit re-enrolment.
+    # 'revoked' — after the upgrade every instance needs an explicit re-enrolment.
     db = str(tmp_path / "curator.db")
-    backups = str(tmp_path / "backups")
     conn = _open(db)
     try:
-        _migrate_to_v1_only(conn, db, backups)
+        _migrate_to_v1_only(conn)
         conn.execute("INSERT INTO instances (id, title) VALUES ('main', 'Main')")
 
-        result = migrate(conn, db, backups)  # applies steps 2 and 3
+        result = migrate(conn)  # applies steps 2 and 3
         assert result.ok and _version(conn) == MAX_VERSION
 
         row = conn.execute(
@@ -237,11 +190,10 @@ def test_step3_keeps_existing_instances_and_drops_only_title(tmp_path):
     forgets to copy rows across.
     """
     db = str(tmp_path / "curator.db")
-    backups = str(tmp_path / "backups")
     conn = _open(db)
     try:
         # Bring the DB to version 2 only (the pre-simplification schema).
-        migrate(conn, db, backups, steps=STEPS[:2], max_version=2)
+        migrate(conn, steps=STEPS[:2], max_version=2)
         assert _version(conn) == 2
         conn.execute(
             "INSERT INTO instances (id, title, status, secret_hash, install_uuid, "
@@ -258,7 +210,7 @@ def test_step3_keeps_existing_instances_and_drops_only_title(tmp_path):
         )
         conn.commit()
 
-        result = migrate(conn, db, backups)  # applies step 3
+        result = migrate(conn)  # applies step 3
         assert result.ok and not result.degraded
         assert _version(conn) == MAX_VERSION
 
@@ -283,10 +235,9 @@ def test_multiple_null_secret_hash_rows_coexist_but_dupes_collide(tmp_path):
     # NULL under a UNIQUE index does not collide in SQLite, so many not-yet-enrolled
     # rows coexist; two identical NON-null hashes still collide (the guard works).
     db = str(tmp_path / "curator.db")
-    backups = str(tmp_path / "backups")
     conn = _open(db)
     try:
-        migrate(conn, db, backups)
+        migrate(conn)
         for iid in ("a", "b", "c"):
             conn.execute("INSERT INTO instances (id) VALUES (?)", (iid,))
         n_null = conn.execute(
@@ -317,13 +268,12 @@ def test_v1_to_latest_is_idempotent_on_rerun(tmp_path):
     # and `DROP COLUMN` both fail hard on a second application, and the version guard
     # inside the transaction is the only thing that stops them running twice.
     db = str(tmp_path / "curator.db")
-    backups = str(tmp_path / "backups")
     conn = _open(db)
     try:
-        _migrate_to_v1_only(conn, db, backups)
-        r2 = migrate(conn, db, backups)  # v1 -> head
+        _migrate_to_v1_only(conn)
+        r2 = migrate(conn)  # v1 -> head
         assert r2.ok and _version(conn) == MAX_VERSION
-        r3 = migrate(conn, db, backups)  # head -> head, pure no-op
+        r3 = migrate(conn)  # head -> head, pure no-op
         assert r3.ok and not r3.degraded and _version(conn) == MAX_VERSION
         assert "admin_audit" in _tables(conn)
     finally:
@@ -341,11 +291,10 @@ def test_step4_adds_the_capability_columns_with_honest_defaults(tmp_path):
     version string.
     """
     db = str(tmp_path / "curator.db")
-    backups = str(tmp_path / "backups")
     conn = _open(db)
     try:
         # A live-looking v3 database (one enrolled instance that opted INTO execute_js).
-        migrate(conn, db, backups, steps=STEPS[:3], max_version=3)
+        migrate(conn, steps=STEPS[:3], max_version=3)
         assert _version(conn) == 3
         assert "allow_debugger" not in _columns(conn, "instances")
         conn.execute(
@@ -356,7 +305,7 @@ def test_step4_adds_the_capability_columns_with_honest_defaults(tmp_path):
 
         # Only through step 4 — step 6 drops allow_debugger again, so this test pins the
         # column exactly where v4 introduces it and test_step6 below pins its removal.
-        result = migrate(conn, db, backups, steps=STEPS[:4], max_version=4)  # applies step 4
+        result = migrate(conn, steps=STEPS[:4], max_version=4)  # applies step 4
         assert result.ok and not result.degraded
         assert _version(conn) == 4
         assert {"allow_debugger", "ext_version"} <= _columns(conn, "instances")
@@ -383,11 +332,10 @@ def test_step6_drops_allow_debugger_after_the_single_gate(tmp_path):
     to mean anything.
     """
     db = str(tmp_path / "curator.db")
-    backups = str(tmp_path / "backups")
     conn = _open(db)
     try:
         # A live-looking v5 database (one enrolled instance that opted into JS & Debugger).
-        migrate(conn, db, backups, steps=STEPS[:5], max_version=5)
+        migrate(conn, steps=STEPS[:5], max_version=5)
         assert _version(conn) == 5
         assert "allow_debugger" in _columns(conn, "instances")
         conn.execute(
@@ -396,7 +344,7 @@ def test_step6_drops_allow_debugger_after_the_single_gate(tmp_path):
         )
         conn.commit()
 
-        result = migrate(conn, db, backups)  # applies step 6 (head)
+        result = migrate(conn)  # applies step 6 and every later one
         assert result.ok and not result.degraded
         assert _version(conn) == MAX_VERSION
         cols = _columns(conn, "instances")
@@ -425,10 +373,9 @@ def test_step5_records_how_audited_code_ran_and_backfills_the_only_honest_answer
     async-function semantics for code that never had them.
     """
     db = str(tmp_path / "curator.db")
-    backups = str(tmp_path / "backups")
     conn = _open(db)
     try:
-        migrate(conn, db, backups, steps=STEPS[:4], max_version=4)
+        migrate(conn, steps=STEPS[:4], max_version=4)
         assert "await_promise" not in _columns(conn, "js_audit")
         conn.execute(
             "INSERT INTO js_audit (ts, instance_id, code, initiator) "
@@ -436,7 +383,7 @@ def test_step5_records_how_audited_code_ran_and_backfills_the_only_honest_answer
         )
         conn.commit()
 
-        result = migrate(conn, db, backups)  # applies step 5
+        result = migrate(conn)  # applies step 5
         assert result.ok and not result.degraded
         assert _version(conn) == MAX_VERSION
         assert "await_promise" in _columns(conn, "js_audit")
@@ -451,11 +398,10 @@ def test_step7_adds_tab_leases_keyed_by_instance_and_tab(tmp_path):
     """open_tab's per-tab lease (#72) moves from process memory into ``tab_leases``: one
     row per ``(instance_id, tab_id)``, so a second lease on the same tab must collide."""
     db = str(tmp_path / "curator.db")
-    backups = str(tmp_path / "backups")
     conn = _open(db)
     try:
         # A live-looking v6 database.
-        migrate(conn, db, backups, steps=STEPS[:6], max_version=6)
+        migrate(conn, steps=STEPS[:6], max_version=6)
         assert _version(conn) == 6
         assert "tab_leases" not in _tables(conn)
         conn.execute(
@@ -463,9 +409,9 @@ def test_step7_adds_tab_leases_keyed_by_instance_and_tab(tmp_path):
         )
         conn.commit()
 
-        result = migrate(conn, db, backups)  # applies step 7 and every later one
+        result = migrate(conn, steps=STEPS[:7], max_version=7)  # applies step 7 only
         assert result.ok and not result.degraded
-        assert _version(conn) == MAX_VERSION
+        assert _version(conn) == 7
         assert _columns(conn, "tab_leases") == {"instance_id", "tab_id", "leased_at", "until"}
 
         conn.execute(
@@ -481,19 +427,19 @@ def test_step7_adds_tab_leases_keyed_by_instance_and_tab(tmp_path):
         conn.close()
 
 
-def test_step8_adds_page_notes_open_until_marked_done(tmp_path):
+def test_step8_adds_page_notes_and_step9_keeps_them(tmp_path):
     """Tack exports land in ``page_notes``; a fresh row is open (``done_at`` NULL) and the
-    NOT NULL columns refuse a row without them."""
+    NOT NULL columns refuse a row without them. Step 9 then drops the tables of removed
+    features and every settings key but the enrollment window's, and the notes survive."""
     db = str(tmp_path / "curator.db")
-    backups = str(tmp_path / "backups")
     conn = _open(db)
     try:
-        migrate(conn, db, backups, steps=STEPS[:7], max_version=7)
+        migrate(conn, steps=STEPS[:7], max_version=7)
         assert "page_notes" not in _tables(conn)
 
-        result = migrate(conn, db, backups)  # applies step 8 (head)
+        result = migrate(conn, steps=STEPS[:8], max_version=8)  # applies step 8 only
         assert result.ok and not result.degraded
-        assert _version(conn) == MAX_VERSION
+        assert _version(conn) == 8
         assert _columns(conn, "page_notes") == {
             "id", "instance_id", "url", "title", "md", "count", "created_at", "done_at",
         }
@@ -507,19 +453,28 @@ def test_step8_adds_page_notes_open_until_marked_done(tmp_path):
                 "INSERT INTO page_notes (instance_id, url, title, count, created_at) "
                 "VALUES ('main', 'https://a/', 'A', 2, 1)"
             )
+        for key in ("enroll_window_until", "enroll_window_code", "curator_stopped_at"):
+            conn.execute("INSERT INTO settings (key, value) VALUES (?, '1')", (key,))
+
+        result = migrate(conn)  # applies step 9 (head)
+        assert result.ok and not result.degraded
+        assert _version(conn) == MAX_VERSION == 9
+        assert not (REMOVED_TABLES & _tables(conn))
+        assert conn.execute("SELECT id, url FROM page_notes").fetchall() == [(1, "https://a/")]
+        assert sorted(r[0] for r in conn.execute("SELECT key FROM settings")) == [
+            "enroll_window_code", "enroll_window_until",
+        ]
     finally:
         conn.close()
 
 
 def test_failing_step_is_degraded_and_rolls_back(tmp_path):
     db = str(tmp_path / "curator.db")
-    backups = str(tmp_path / "backups")
-
     bad_steps = [(1, ["CREATE TABLE ok_table (x INTEGER)", "THIS IS NOT SQL"])]
 
     conn = _open(db)
     try:
-        result = migrate(conn, db, backups, steps=bad_steps, max_version=1)
+        result = migrate(conn, steps=bad_steps, max_version=1)
         assert result.degraded and not result.ok
         # BEGIN IMMEDIATE means the partial DDL AND the version bump rolled back.
         assert _version(conn) == 0

@@ -39,16 +39,12 @@ CMD_OPEN_TAB = "open_tab"
 CMD_CLOSE_TAB = "close_tab"
 CMD_GET_TAB = "get_tab"
 CMD_FOCUS_TAB = "focus_tab"
-# Raise a window to the foreground by id, changing NOTHING inside it (no tab is
-# activated). The startpage "click a space" jump uses this to bring a foreign
-# instance's browser to the front without touching its tabs (§10/§14.1).
-CMD_FOCUS_WINDOW = "focus_window"
 CMD_NAVIGATE_TAB = "navigate_tab"
 # Download a url THROUGH THE BROWSER (chrome.downloads) in the instance's session, landing the
 # file in the browser's download dir and answering its on-disk path. FIXED-function like
 # navigate_tab: ``url`` is DATA (never source spliced into a page eval), so NOT in
-# ``_AUDITED_COMMANDS``, no execute_js checkbox and no ``js_audit`` row. Still pause-gated and
-# behind the extension's http/https edge guard, like every verb that reaches the browser.
+# ``_AUDITED_COMMANDS``, no execute_js checkbox and no ``js_audit`` row. Still behind the
+# extension's http/https edge guard, like every verb that reaches a page.
 CMD_DOWNLOAD_FILE = "download_file"
 CMD_MERGE_WINDOWS = "merge_windows"
 CMD_EXECUTE_JS = "execute_js"
@@ -57,16 +53,16 @@ CMD_EXECUTE_JS = "execute_js"
 # CSP `script-src` `'unsafe-eval'`. Same checkbox gate and same §12 audit as execute_js.
 CMD_EXECUTE_JS_DEBUGGER = "execute_js_debugger"
 # Move ONE tab to a window/position inside a SINGLE browser. Relocation BETWEEN
-# instances is the open+close pair of §7, which works only because the browsers are
-# separate processes; between the windows of one browser there was no verb at all.
+# instances is relocate_tab's open+close pair, which works only because the browsers are
+# separate processes.
 CMD_MOVE_TAB = "move_tab"
 # Read a page's text, and wait for a page condition. Both inject a FIXED function that is
 # committed into the extension bundle and known at build time — NOT arbitrary code — so
 # neither is behind the execute_js checkbox and neither writes a ``js_audit`` row. §12's
 # argument for that gate is "усечённый код нереконструируем"; with a fixed function there
 # is nothing to reconstruct. Every OTHER gate still applies to them, exactly as to every
-# command: the pause/stop gate, the revoke check, ``stale_session``, and the extension's
-# own http/https edge guard on the target tab.
+# command: the revoke check, ``stale_session``, and the extension's own http/https edge
+# guard on the target tab.
 CMD_GET_TEXT = "get_text"
 CMD_WAIT_FOR = "wait_for"
 # Set the value of a controlled (React/Vue) input in ONE call. The extension writes through
@@ -75,16 +71,13 @@ CMD_WAIT_FOR = "wait_for"
 # with ``contenteditable`` coverage. FIXED-function like ``get_text`` / ``wait_for``: ``selector``
 # and ``value`` are DATA fed to ``querySelector`` and a value assignment, never source spliced
 # into a page eval — so it is NOT behind the execute_js checkbox and writes NO ``js_audit`` row.
-# It IS a MUTATION (it writes into the page as the user), so the service side gates it behind the
-# pause/stop switch, exactly like ``navigate_tab`` — as it gates every verb that reaches the
-# browser, the read-only fixed ones (``get_text`` / ``wait_for``) included; the mutation is what
-# sets set_input apart from those, not the gate.
+# It IS a MUTATION (it writes into the page as the user); that is what sets it apart from the
+# read-only fixed verbs (``get_text`` / ``wait_for``).
 CMD_SET_INPUT = "set_input"
 # Fixed-function click twin of set_input: ``selector`` is DATA fed to ``querySelector`` (never
 # source spliced into a page eval), so it is NOT behind the execute_js checkbox and writes NO
-# ``js_audit`` row. It IS a MUTATION (it clicks the page as the user), so the service side gates
-# it behind the pause/stop switch, exactly like set_input; the extension applies the same
-# http/https edge guard on the target tab. Works on CSP-locked pages because the click is a
+# ``js_audit`` row. It IS a MUTATION (it clicks the page as the user), like set_input; the
+# extension applies the same http/https edge guard on the target tab. Works on CSP-locked pages because the click is a
 # chrome.scripting injection, which bypasses the page's ``script-src`` — the whole reason it exists.
 CMD_CLICK = "click"
 # Scroll a tab until the element count for a selector stops growing (or a target / deadline
@@ -133,8 +126,7 @@ CMD_STOP_WS_CAPTURE = "stop_ws_capture"
 # every injecting/attaching verb fails on it with the opaque "Extension manifest must request
 # permission…". ``wake_tab`` reloads it — a reload re-materialises a discarded tab — and waits for
 # ``status:complete``. A FIXED action, not arbitrary code (like ``navigate_tab``): no execute_js
-# checkbox, no ``js_audit`` row. It IS a mutation (it reloads), so the SERVICE side gates it behind
-# the pause/stop switch. Answers ``{wasDiscarded}`` so the caller learns whether it was a real wake
+# checkbox, no ``js_audit`` row. It IS a mutation (it reloads). Answers ``{wasDiscarded}`` so the caller learns whether it was a real wake
 # or a reload of an already-live tab — ``wake_tab`` ALWAYS reloads, so on a live tab it is a full
 # reload that loses page state, not a no-op.
 CMD_WAKE_TAB = "wake_tab"
@@ -147,24 +139,23 @@ CMD_WAKE_TAB = "wake_tab"
 # ``execute_js``. ``selector`` is OPTIONAL: absent, the whole visible frame; present, a
 # crop to the element's bounding box (cheap path via ``OffscreenCanvas``, debugger path via a native
 # CDP clip). A one-shot READ like ``get_text``, so it is NOT on the audit allowlist and writes NO
-# ``js_audit`` row. The SERVICE side gates it behind the pause switch (it reaches the browser) and
-# caps the returned image's size, refusing an oversized frame with ``precondition_failed``.
+# ``js_audit`` row. The SERVICE side caps the returned image's size, refusing an oversized frame
+# with ``precondition_failed``.
 CMD_SCREENSHOT = "screenshot"
 # The HTTP half of the capture ``start_ws_capture`` opens (§12): the same ``Network.*`` delivery
 # records the tab's requests. ``list_network_requests`` is a NON-draining read of that in-memory
 # buffer and never reaches the page; ``get_network_request`` adds one response body through
-# ``Network.getResponseBody`` on the live session, so it is pause-gated. Neither is audited — the
-# channel was audited once, at ``start_ws_capture``.
+# ``Network.getResponseBody`` on the live session. Neither is audited — the channel was audited
+# once, at ``start_ws_capture``.
 CMD_LIST_NETWORK_REQUESTS = "list_network_requests"
 CMD_GET_NETWORK_REQUEST = "get_network_request"
 # Viewport emulation (§12): ``Emulation.setDeviceMetricsOverride`` held on the tab's shared
-# debugger session; width and height both absent clear it (teardown — not pause- or
-# checkbox-gated). Same checkbox as ``set_focus_emulation``, no arbitrary code, no ``js_audit`` row.
+# debugger session; width and height both absent clear it (teardown — not checkbox-gated). Same checkbox as ``set_focus_emulation``, no arbitrary code, no ``js_audit`` row.
 CMD_SET_VIEWPORT = "set_viewport"
 # Performance trace (§12). ``start_trace`` is DATA-BEARING — the trace carries the page's URLs,
 # script names and screenshots — so it is in ``_AUDITED_COMMANDS`` with the synthetic code marker
 # ``[trace:start]``, exactly like ``start_ws_capture``. ``stop_trace`` is teardown (not
-# pause-gated): it ends the trace and saves the JSON through chrome.downloads, answering the path.
+# checkbox-gated): it ends the trace and saves the JSON through chrome.downloads, answering the path.
 CMD_START_TRACE = "start_trace"
 CMD_STOP_TRACE = "stop_trace"
 
@@ -217,7 +208,7 @@ REJECT_DUPLICATE = "duplicate_instance"
 # There is no `origin` verdict: an origin is self-reported by the very client it would
 # vet. The hello frame may CARRY an origin; the service ignores it (neither compared nor
 # stored).
-# hello verdicts the client acts on (§7): the secret matched a REVOKED row, or matched
+# hello verdicts the client acts on (§6): the secret matched a REVOKED row, or matched
 # no active/pending row at all (unknown — e.g. never approved, or deleted). The client
 # distinguishes these to decide whether to re-enroll (unknown) or stop (revoked).
 REJECT_REVOKED = "revoked"
@@ -232,7 +223,7 @@ ENROLL_BAD_CODE = "bad_code"
 # objection the removed approval step really answered — a name collision — and it is
 # refused loudly rather than turned into a manual step on every ordinary enrolment. An
 # EXISTING-BUT-REVOKED id is NOT this: taking it back is the restore path for a revoked
-# MAIN and is accepted (see ``queries.enroll_instance``).
+# instance and is accepted (see ``queries.enroll_instance``).
 ENROLL_ID_TAKEN = "id_taken"
 # The proposed `instanceId` is outside the charset/length the row's PRIMARY KEY accepts
 # (:data:`INSTANCE_ID_RE`). The extension validates the same expression before it sends,
@@ -345,8 +336,8 @@ def _safe_int(value: Any) -> int:
     """Coerce a client-supplied age to int; a malformed value becomes 0 (fresh).
 
     A non-numeric ``ageMs``/``openedAgoMs`` must NOT raise and abort the whole
-    snapshot transaction — that would drop an authenticated instance out of
-    curation until it reconnects (same reasoning as the non-int tabId skip).
+    snapshot transaction — that would leave an authenticated instance's mirror
+    unrefreshed until it reconnects (same reasoning as the non-int tabId skip).
     """
     try:
         return int(value or 0)

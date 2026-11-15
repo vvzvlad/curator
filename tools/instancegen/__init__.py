@@ -7,8 +7,8 @@ around it. Two commands, in order:
 
 * a copy of the repo's ``extension/`` (dev cruft skipped). The manifest has no
   ``key`` and only ``<all_urls>`` host permissions, so the extension id is Chromium's
-  hash of the load path, which nothing consumes (no origin is checked on ``/ext`` and
-  ``/api/*`` CORS accepts any origin);
+  hash of the load path, which nothing consumes (no origin is checked on ``/ext`` or
+  ``/api/*``);
 * no ``instance.json``, token, service URL or ``instanceId``: the bundle carries no
   credential and no address.
 

@@ -8,7 +8,7 @@ An instance is a THIN wrapper: `generate` builds only an empty `--user-data-dir`
 profile during enrollment, so `generate` takes no token and no serviceUrl.
 
 The `bundle` build (a universal, key-free, instance.json-free copy) is covered in
-`tests/test_enroll_metrics_and_bundle.py`. Operational acceptance (an instance actually
+`tests/test_bundle.py`. Operational acceptance (an instance actually
 enrolling, a clone re-enrolling) needs a real browser and is a MANUAL checklist in
 `tools/README.md` — deliberately NOT faked here.
 
@@ -271,7 +271,7 @@ def test_cli_generate_runs_end_to_end(tmp_path):
 def test_bundle_takes_no_key_file_and_nothing_stamps_a_manifest(tmp_path):
     """The key existed only to PIN the extension id for `EXT_ALLOWED_ORIGINS`.
 
-    That allow-list is gone (src/api/cors.py), so the whole key layer went with it: no
+    The service checks no origin, so there is no key layer: no
     `--key-file` flag, no `keys` module, no stamping helpers, and no `key` field in the
     repo manifest. Redden: reintroduce any of them and one of these assertions fails.
     """
@@ -319,8 +319,9 @@ def test_stamp_build_identity_sets_the_version_and_changes_nothing_else():
     # …and in the same order, with `version` still in its original slot (no field is
     # inserted next to it anymore).
     assert list(after) == list(before)
-    # The Russian comment text survives UNESCAPED (ensure_ascii=False), not as \uXXXX.
-    assert "«Читать и изменять закладки»" in after_text
+    # The non-ASCII comment text survives UNESCAPED (ensure_ascii=False), not as \uXXXX.
+    non_ascii = {ch for ch in before_text if ord(ch) > 127}
+    assert non_ascii and non_ascii <= set(after_text)
     assert "\\u" not in after_text
     # manifest_version 3 is untouched — the output is still a loadable MV3 manifest.
     assert after["manifest_version"] == 3
@@ -1758,14 +1759,14 @@ def test_chromium_unpacked_id_matches_the_real_deployment():
 
     Chromium hashes the absolute load path with SHA-256, takes 16 bytes and maps each
     nibble 0-15 onto 'a'-'p'. Pinned against the id the owner's browsers actually show for
-    `/Users/vvzvlad/Data/Projects/arcextension/dist`, because a derivation that is merely
+    `/Users/vvzvlad/Data/Projects/curator/dist`, because a derivation that is merely
     plausible would exclude the WRONG id — i.e. silently do nothing.
 
     Redden: change the byte count, the alphabet or the hash.
     """
     assert state.chromium_unpacked_extension_id(
-        "/Users/vvzvlad/Data/Projects/arcextension/dist"
-    ) == "enhmndaehfanaeinicoffekhbepjhkmf"
+        "/Users/vvzvlad/Data/Projects/curator/dist"
+    ) == "kjmdlcljlpcgadplebpjbbckbacknbpl"
 
 
 def test_copy_state_excludes_the_bundle_this_instance_loads_unpacked(

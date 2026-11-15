@@ -66,24 +66,6 @@
       <p id="window-error" class="inline-error" hidden></p>
     </section>
 
-    <!-- Revoking MAIN. Opened in place by the MAIN row's button (app.js), because this is
-         the one revoke whose consequences have to be read BEFORE it is sent, not explained
-         by a 409 afterwards. -->
-    <section id="revoke-main-section" class="card card-revoke" hidden>
-      <p class="card-title">Отозвать <code id="revoke-main-id"></code></p>
-      <p class="lead">Это главный браузер: в него куратор сводит всё, что не разложено
-        правилами. Отзыв стирает его доступ — браузер отключится и вернётся только новой
-        регистрацией под тем же именем. Главным он при этом быть не перестанет: какой
-        браузер главный, задаёт MAIN_INSTANCE_ID в настройках сервиса, и пока эта настройка
-        не изменена и сервис не перезапущен, куратор продолжит сгонять вкладки на это
-        имя.</p>
-      <div class="revoke-row">
-        <button id="revoke-main-confirm" class="btn btn-danger" type="button">Отозвать доступ</button>
-        <button id="revoke-main-cancel" class="btn btn-ghost" type="button">Отмена</button>
-      </div>
-      <p id="revoke-main-error" class="inline-error" hidden></p>
-    </section>
-
     <section id="instances-section" class="card">
       <p class="card-title">Браузеры<span id="instances-count" class="card-count"></span></p>
       <table class="fleet">

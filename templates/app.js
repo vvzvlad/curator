@@ -3,8 +3,7 @@
 //
 // Enrolment is one step (§6): a browser that submits the registration code enrols itself
 // under the id typed in its own settings, so there is nothing here to approve. A REFUSED
-// attempt is not visible here — it is reported in that browser's settings and counted in
-// /metrics (`curator-enroll-id-taken` alerts on the collision case).
+// attempt is not visible here — it is reported in that browser's settings.
 //
 // SECURITY: every value rendered here is written with element.textContent
 // — this file assigns raw markup to no element — so a value like `<img src=x onerror=…>`
@@ -77,13 +76,10 @@ function clearSlot(node) {
 // Builds the Error a failed response is reported with — used by BOTH wrappers below, so a
 // read (apiGet) shows the operator the same words a write (apiSend) does.
 //
-// The Error carries `.status`: a caller that must react to a SPECIFIC status (the 409 the
-// MAIN-revoke guard answers with) cannot parse it back out of the message.
-//
 // The error TEXT is read from both shapes, and that is not a nicety. `_http_exception`
 // (src/app.py) renders a dict `detail` as JSON and every OTHER `detail` — i.e. nearly all
 // of them — as plain text. Reading only `res.json().error` would swallow every string
-// detail (e.g. the MAIN-revoke 409's explanation) and show a bare status code.
+// detail and show a bare status code.
 const ERROR_DETAIL_MAX = 300; // one-line error box: enough for a sentence, not a page
 
 async function responseError(method, path, res) {
@@ -114,9 +110,7 @@ async function responseError(method, path, res) {
   if (text) {
     detail = text.length > ERROR_DETAIL_MAX ? text.slice(0, ERROR_DETAIL_MAX) + "…" : text;
   }
-  const err = new Error(method + " " + path + " -> " + detail);
-  err.status = res.status;
-  return err;
+  return new Error(method + " " + path + " -> " + detail);
 }
 
 async function apiGet(path) {
@@ -344,28 +338,9 @@ async function copyCode() {
 }
 
 // --- instances ---------------------------------------------------------------
-// The MAIN id as the SERVER reports it (`GET /admin/instances`). The console cannot derive
-// it — MAIN_INSTANCE_ID is service configuration — and without it the MAIN row cannot be
-// marked, nor its revoke explained before it is sent instead of after a 409.
-let mainInstanceId = null;
-
 const EMPTY_TEXT = "Ни один браузер ещё не зарегистрирован.";
 
-// A 409 from a revoke means exactly one thing (src/db/queries.py `revoke_instance`): the
-// target is the configured MAIN and the request did not repeat its id. Both call sites send
-// the id the list reported, so reaching this means MAIN changed under us. The server's
-// sentence is kept — it names the guard — but it is written in the API's language and about
-// the API's field, so it is introduced in the page's.
-const MAIN_CHANGED_NOTE =
-  "Главный браузер сменился с момента, когда был прочитан список — список обновлён. " +
-  "Ответ сервера: ";
-
-function revokeRefusalText(err) {
-  return err.status === 409 ? MAIN_CHANGED_NOTE + err.message : err.message;
-}
-
-// green = on the wire, amber = enrolled but silent, grey = revoked. Same dictionary as the
-// startpage status bar, so one glance means the same thing on both pages.
+// green = on the wire, amber = enrolled but silent, grey = revoked.
 function instanceState(inst, now) {
   if (inst.status === "revoked") return { dot: "grey", text: "отозван" };
   if (inst.status !== "active") return { dot: "grey", text: String(inst.status) };
@@ -373,12 +348,10 @@ function instanceState(inst, now) {
   return { dot: "warn", text: silenceLabel(inst.last_seen_at, now) };
 }
 
-// Reading order: MAIN first (it is the one row whose loss changes how the curator routes),
-// then the browsers that are on the wire, then the silent ones, then the revoked. The server
-// returns the rows by id — an order in which a revoked browser retired last month can sit
-// between two live ones.
+// Reading order: the browsers that are on the wire, then the silent ones, then the revoked.
+// The server returns the rows by id — an order in which a revoked browser retired last month
+// can sit between two live ones.
 function fleetRank(inst) {
-  if (mainInstanceId !== null && inst.id === mainInstanceId) return 0;
   if (inst.status === "revoked") return 3;
   return inst.connected ? 1 : 2;
 }
@@ -428,8 +401,8 @@ function openRowPanel(afterRow, text) {
   return { box: box, errorSlot: errorSlot };
 }
 
-// Revoke an ordinary (non-MAIN) instance: confirmed in place, one strip under its row.
-function confirmOrdinaryRevoke(tr, instanceId) {
+// Revoke an instance: confirmed in place, one strip under its row.
+function confirmRevoke(tr, instanceId) {
   const panel = openRowPanel(
     tr,
     "Отозвать «" + instanceId + "»? Браузер потеряет доступ и вернётся только новой " +
@@ -452,63 +425,11 @@ function confirmOrdinaryRevoke(tr, instanceId) {
       await apiSend("POST", "/admin/instances/" + encodeURIComponent(instanceId) + "/revoke", {});
     } catch (e) {
       confirm.disabled = false;
-      // 409 = this row turned out to be MAIN after all (the list is a snapshot; MAIN is
-      // service configuration and can have changed under us). Say so where the click was,
-      // and let the refresh below re-mark the row.
-      setSlot(panel.errorSlot, revokeRefusalText(e));
-      if (e.status === 409) renderInstances().catch(() => {});
+      setSlot(panel.errorSlot, e.message);
       return;
     }
     await renderInstances().catch(() => {});
   });
-}
-
-// Revoke MAIN: the dedicated block, opened BEFORE the request goes out. What it says is
-// what this button can actually do — it wipes MAIN's credential, and it does NOT hand the
-// MAIN role to anyone else, because the role is MAIN_INSTANCE_ID in the service's own
-// configuration and nothing served over HTTP can move it.
-function openMainRevoke(instanceId) {
-  closeRowPanel();
-  const section = byId("revoke-main-section");
-  byId("revoke-main-id").textContent = instanceId;
-  clearSlot(byId("revoke-main-error"));
-  byId("revoke-main-confirm").disabled = false;
-  section.hidden = false;
-  section.scrollIntoView({ block: "nearest" });
-}
-
-function closeMainRevoke() {
-  byId("revoke-main-section").hidden = true;
-  clearSlot(byId("revoke-main-error"));
-}
-
-async function submitMainRevoke() {
-  const instanceId = byId("revoke-main-id").textContent;
-  const confirm = byId("revoke-main-confirm");
-  const errorSlot = byId("revoke-main-error");
-  if (!instanceId) return;
-  clearSlot(errorSlot);
-  confirm.disabled = true;
-  try {
-    // `replacement` repeats the CURRENT MAIN id: the server refuses a MAIN revoke that does
-    // not (src/db/queries.py `revoke_instance`) — a deliberate "say it twice" guard. We know
-    // the id because the list reports it, so the request is right the first time and the
-    // operator never meets a dead end.
-    await apiSend(
-      "POST", "/admin/instances/" + encodeURIComponent(instanceId) + "/revoke",
-      { replacement: mainInstanceId }
-    );
-  } catch (e) {
-    confirm.disabled = false;
-    // The 409 handling stays as the safety net for the one case the pre-filled request
-    // cannot cover: MAIN changed between the read and this click (a restart with a
-    // different MAIN_INSTANCE_ID). The server's own sentence explains it.
-    setSlot(errorSlot, revokeRefusalText(e));
-    if (e.status === 409) renderInstances().catch(() => {});
-    return;
-  }
-  closeMainRevoke();
-  await renderInstances().catch(() => {});
 }
 
 function instanceRow(inst, now) {
@@ -524,11 +445,6 @@ function instanceRow(inst, now) {
   const name = el("span", inst.id);                  // the id IS the name (§6)
   name.className = "name";
   nameCell.appendChild(name);
-  if (mainInstanceId !== null && inst.id === mainInstanceId) {
-    const tag = el("span", "MAIN");
-    tag.className = "tag";
-    nameCell.appendChild(tag);
-  }
   tr.appendChild(nameCell);
 
   tr.appendChild(el("td", state.text));
@@ -555,11 +471,7 @@ function instanceRow(inst, now) {
     revokeBtn.type = "button";
     revokeBtn.className = "btn btn-mini is-revoke";
     revokeBtn.addEventListener("click", () => {
-      if (mainInstanceId !== null && inst.id === mainInstanceId) {
-        openMainRevoke(inst.id);
-        return;
-      }
-      confirmOrdinaryRevoke(tr, inst.id);
+      confirmRevoke(tr, inst.id);
     });
     actionCell.appendChild(revokeBtn);
   }
@@ -582,11 +494,6 @@ async function renderInstances() {
     throw e;
   }
   const rows = data.instances || [];
-  mainInstanceId = typeof data.main_instance_id === "string" ? data.main_instance_id : null;
-  // A MAIN-revoke block left open for a row that is gone (or is no longer MAIN) would
-  // arm a button against a stale target.
-  const pending = byId("revoke-main-id").textContent;
-  if (pending && pending !== mainInstanceId) closeMainRevoke();
   closeRowPanel();
   body.textContent = "";
   empty.textContent = EMPTY_TEXT;
@@ -631,11 +538,6 @@ function wireButtons() {
   byId("copy-code").addEventListener("click", () => {
     copyCode();
   });
-
-  byId("revoke-main-confirm").addEventListener("click", () => {
-    submitMainRevoke();
-  });
-  byId("revoke-main-cancel").addEventListener("click", closeMainRevoke);
 
   byId("logout").addEventListener("click", async () => {
     stopCountdown();

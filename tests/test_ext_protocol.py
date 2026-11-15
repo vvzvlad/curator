@@ -199,15 +199,15 @@ def test_command_verbs_mirror_the_extension_exactly():
     """
     js = {k: v for k, v in _js_wire_constants().items() if k.startswith("CMD_")}
     assert js == _py_wire_constants("CMD_")
-    # The seven original verbs plus move_tab, focus_window, the FIXED-function observation
+    # The original verbs plus move_tab, the FIXED-function observation
     # verbs (get_text, wait_for, scroll_until, poll_job), the FIXED-but-MUTATING set_input
-    # (fixed body, yet pause-gated on the service side), the arbitrary-code start_js, the
+    # (fixed body, yet a write into the page), the arbitrary-code start_js, the
     # first chrome.debugger verb set_focus_emulation, and the WebSocket-capture trio
     # (start_ws_capture / read_ws_frames / stop_ws_capture) — spelled out so a silent RENAME of
     # a live wire string (which would keep both sides equal, and break every deployed copy of
     # the other half) still reddens.
     assert set(js.values()) == {
-        "open_tab", "close_tab", "get_tab", "focus_tab", "focus_window", "navigate_tab",
+        "open_tab", "close_tab", "get_tab", "focus_tab", "navigate_tab",
         "merge_windows", "execute_js", "move_tab", "get_text", "set_input", "wait_for",
         "scroll_until", "start_js", "poll_job", "set_focus_emulation",
         "start_ws_capture", "read_ws_frames", "stop_ws_capture",
@@ -217,10 +217,10 @@ def test_command_verbs_mirror_the_extension_exactly():
         "screenshot",
         # execute_js_debugger: CSP-bypass twin of execute_js — chrome.debugger Runtime.evaluate.
         "execute_js_debugger",
-        # click: fixed-function click twin of set_input — selector is DATA, pause-gated, no audit.
+        # click: fixed-function click twin of set_input — selector is DATA, no checkbox/audit.
         "click",
         # download_file: fetch a url through the browser (chrome.downloads) in the instance's
-        # session — url is DATA, pause-gated, no checkbox/audit (like navigate_tab).
+        # session — url is DATA, no checkbox/audit (like navigate_tab).
         "download_file",
         # The HTTP half of the network capture, viewport emulation and the performance trace.
         "list_network_requests", "get_network_request", "set_viewport",

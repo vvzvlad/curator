@@ -27,30 +27,18 @@ def sha256_hex(raw_secret: str) -> str:
     return hashlib.sha256(raw_secret.encode("utf-8")).hexdigest()
 
 
-class RevokeMainRefused(Exception):
-    """Revoking the configured MAIN requires ``replacement == MAIN_INSTANCE_ID`` (§5).
-
-    ``replacement`` is a PRECONDITION on the CURRENT env MAIN, not a runtime override:
-    there is nowhere to persist a new MAIN — MAIN_INSTANCE_ID is env config the
-    service cannot rewrite. Task E maps this refusal to HTTP 409 (acceptance 9).
-    """
-
-
 @dataclass
 class RevokeResult:
-    """Outcome of :func:`revoke_instance` — enough for the caller (Task E) to know it
-    succeeded and then close the live socket best-effort AFTER commit (async, outside
-    the txn); ``instance_id`` is how the /admin handler finds the registry entry."""
+    """Outcome of :func:`revoke_instance` — enough for the caller to know it succeeded and
+    then close the live socket best-effort AFTER commit (async, outside the txn);
+    ``instance_id`` is how the /admin handler finds the registry entry."""
 
     instance_id: str
     revoked: bool   # a row transitioned to 'revoked' this call (rowcount > 0)
-    was_main: bool  # the target was the configured MAIN (a guarded revoke)
 
 
-# Revoke in ONE transaction (§5). session_id=NULL is REQUIRED: mark_disconnected does
-# NOT clear it, and mirror.load_mirror keeps a relocate live only while both endpoints'
-# sessions still match — a NULL session drops it out of live_relocations at once. The
-# status='revoked' itself is the retire INTENT the pass scans for.
+# Revoke in ONE transaction (§5). session_id=NULL: a revoked row carries no live session,
+# so the MCP envelope cannot hand a dead epoch out as ``expected_session``.
 #
 # connected/focused_window_id are cleared HERE as well: the caller's socket close is a
 # no-op without a registry entry, and ``mark_disconnected`` runs only from a socket
@@ -67,40 +55,18 @@ WHERE id = ?
 """
 
 
-def revoke_instance(
-    conn: sqlite3.Connection,
-    instance_id: str,
-    *,
-    now: int,
-    main_instance_id: str,
-    replacement: str | None = None,
-) -> RevokeResult:
+def revoke_instance(conn: sqlite3.Connection, instance_id: str, *, now: int) -> RevokeResult:
     """Revoke ``instance_id`` in ONE transaction (§5). Sync ``fn(conn)``.
 
-    Sets ``status='revoked'``, ``revoked_at=now`` and — REQUIRED — ``session_id=NULL``
-    (see ``_REVOKE_UPDATE``). Records NO relocation retirement here: the curator PASS's
-    retire step (runner) scans for the ``status='revoked'`` intent and marks the live
-    relocations ``abandoned`` — so this handler does NO async I/O and touches no ``actions``
-    rows (contract: async I/O outside the txn).
-
-    MAIN guard: revoking the configured MAIN is refused unless ``replacement`` equals the
-    current ``main_instance_id``; raises :class:`RevokeMainRefused` (→ 409) BEFORE
-    any write. A non-main revoke ignores ``replacement``.
+    Sets ``status='revoked'``, ``revoked_at=now`` and ``session_id=NULL`` (see
+    ``_REVOKE_UPDATE``). No async I/O here (contract: async I/O outside the txn).
 
     The live-socket close is left to the caller AFTER commit; :class:`RevokeResult`
     carries ``instance_id`` so the /admin handler can look up the registry and close it.
     ``revoked=False`` means no such row existed (the caller maps that to 404).
     """
-    is_main = instance_id == main_instance_id
-    if is_main and replacement != main_instance_id:
-        raise RevokeMainRefused(
-            f"revoking MAIN ({instance_id!r}) requires replacement == the current "
-            f"MAIN_INSTANCE_ID; got {replacement!r}"
-        )
     cur = conn.execute(_REVOKE_UPDATE, (now, instance_id))
-    return RevokeResult(
-        instance_id=instance_id, revoked=cur.rowcount > 0, was_main=is_main
-    )
+    return RevokeResult(instance_id=instance_id, revoked=cur.rowcount > 0)
 
 
 def instance_status(conn: sqlite3.Connection, instance_id: str) -> str | None:
@@ -207,7 +173,7 @@ def resolve_secret(
     itself hashes to something else and matches nothing. ``None`` means no instance carries
     this secret at all (the client is unknown / not yet approved). The status is returned
     raw ('active' / 'revoked' / 'pending') so the channel can map it to the right
-    client-facing verdict (unknown vs revoked, §7).
+    client-facing verdict (unknown vs revoked, §6).
     """
     row = conn.execute(
         "SELECT id, status FROM instances WHERE secret_hash = ?",
@@ -229,7 +195,7 @@ def count_active_instances(conn: sqlite3.Connection) -> int:
 # --- enrolment: the open window IS the permission (§6) -----------------------
 # Create-or-REACTIVATE the instance row the enroll_request asked for, in ONE statement.
 # A brand-new id INSERTs; an EXISTING revoked id is UPDATEd back to 'active' — that is the
-# ONLY path that restores a revoked MAIN (migration 2 retires every pre-enrolment row).
+# ONLY path that restores a revoked instance (migration 2 retires every pre-enrolment row).
 # The ``WHERE instances.status != 'active'`` guard makes an enrolment onto an ALREADY-active
 # id a no-op (rowcount 0 → ENROLL_ID_TAKEN → the refusal the client shows), so an enrolment
 # never silently overwrites a live instance. ``conn_epoch`` / ``connected`` are LEFT
@@ -300,9 +266,9 @@ ORDER BY id
 def list_instances(conn: sqlite3.Connection) -> list[dict]:
     """Return EVERY instance (all statuses) for the operator console.
 
-    Unlike the curator's ``status='active'`` reads, this lists revoked rows too so the
-    operator can see a revoked MAIN awaiting re-enrolment or a retired browser. There is
-    no separate display name: the id IS the name (§6).
+    Unlike the MCP's ``status='active'`` reads, this lists revoked rows too so the
+    operator can see a retired browser. There is no separate display name: the id IS the
+    name (§6).
     """
     rows = conn.execute(_LIST_INSTANCES).fetchall()
     return [
@@ -340,16 +306,11 @@ def insert_admin_audit(
     migration step 2 shipped and cannot be corrected in place:
 
     * ``admin``  — an ADMIN_TOKEN caller: the console over ``/admin``, and equally curl or
-      the MCP agent presenting that token to ``POST /api/enroll/window``. The token is the
-      identity here, not the door;
+      the MCP agent presenting that token. The token is the identity here, not the door;
     * ``system`` — the service's own enrollment writes (the ``enroll`` row a browser's
-      accepted ``enroll_request`` produces, which no human issued);
-    * ``user``   — an enrolled instance acting as the human at the keyboard, i.e. the
-      startpage button behind ``POST /api/enroll/window`` (§13).
+      accepted ``enroll_request`` produces, which no human issued).
 
-    ``admin`` and ``user`` both write ``window_open``, so the initiator is the one signal
-    telling a window armed by the ADMIN_TOKEN apart from one armed by a browser's own
-    secret (:func:`src.api.guards.initiator_for`). Returns the new row id.
+    Returns the new row id.
     """
     cur = conn.execute(
         "INSERT INTO admin_audit (ts, action, install_uuid, instance_id, initiator, detail) "
@@ -369,7 +330,7 @@ def mark_disconnected(
     ``AND conn_epoch = ?`` guard is what makes a half-dead old socket finalized
     30s late a no-op: by then a healthy newer connection has bumped the epoch, so
     this UPDATE matches nothing and does NOT clear the live connection. Dropping
-    the guard would strand the instance out of curation forever on a working link.
+    the guard would strand the instance as disconnected forever on a working link.
     """
     conn.execute(
         "UPDATE instances SET connected = 0, focused_window_id = NULL "

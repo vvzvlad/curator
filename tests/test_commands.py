@@ -47,7 +47,7 @@ async def _until(pred, timeout=2.0):
 
 
 async def _make_db(tmp_path):
-    db = Database(str(tmp_path / "curator.db"), str(tmp_path / "backups"))
+    db = Database(str(tmp_path / "curator.db"))
     await db.open()
     assert not db.degraded
     return db

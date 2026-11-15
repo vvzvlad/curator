@@ -19,7 +19,7 @@ THE mount trap (§11), and exactly how this module avoids each half:
    would add; the SDK follows redirects anyway, but an exact route is cleaner.
 
 ``mcp.run(transport="streamable-http")`` is unusable — it starts its own uvicorn and
-takes the port; the service needs ``/ext``, ``/api/*``, ``/healthz``, ``/metrics`` on
+takes the port; the service needs ``/ext``, ``/api/*``, ``/admin``, ``/healthz`` on
 the same port. The SDK version is NOT pinned (the client hardcodes
 ``follow_redirects=True``, so the Mount 307 is harmless).
 
@@ -40,11 +40,9 @@ import secrets
 from mcp.server import MCPServer
 from mcp.server.streamable_http_manager import StreamableHTTPASGIApp
 from mcp.server.transport_security import TransportSecuritySettings
-from starlette.exceptions import HTTPException
 from starlette.responses import PlainTextResponse
 from starlette.routing import Route
 
-from src.api.auth_metrics import auth_rejections
 from src.mcpiface import tools
 
 # The streamable-HTTP session id of the CURRENT request, set by the ASGI wrapper
@@ -86,13 +84,15 @@ INSTRUCTIONS = (
     "The first HTTP 403 or 429, captcha or \"access restricted\" page means STOP and tell "
     "the user. No retries, no switching to another instance, tab or address to get around "
     "it.\n\n"
+    "An instance whose owner switched agent access off in the extension shows as "
+    "disconnected — do not try to get around it, tell the user.\n\n"
     "Hundreds of calls against one site on the user's account only after the user said yes "
     "to your estimate of the volume. A paid generator: one sample first, show it, then ask.\n\n"
     "Notes the owner leaves on web pages with the Tack toolbar arrive through "
     "list_page_notes: apply them, then close them with mark_page_notes_done.\n\n"
     "Avito (messenger, orders, listings search): the reference is docs/avito.md in the "
-    "tabscurator repo, "
-    "https://gitea.vvzvlad.xyz/projects/tabscurator/src/branch/develop/docs/avito.md — a "
+    "curator repo, "
+    "https://gitea.vvzvlad.xyz/projects/curator/src/branch/develop/docs/avito.md — a "
     "worked example of driving a logged-in site."
 )
 
@@ -106,7 +106,7 @@ def build_mcp(app_ref) -> MCPServer:
     the lifespan has populated ``db`` / ``ext_registry`` / ``settings``). The handler
     bodies live in :mod:`src.mcpiface.tools` and are unit-tested directly.
     """
-    mcp = MCPServer("tabscurator", instructions=INSTRUCTIONS)
+    mcp = MCPServer("curator", instructions=INSTRUCTIONS)
 
     def _host():
         return app_ref.app
@@ -116,8 +116,8 @@ def build_mcp(app_ref) -> MCPServer:
         agent can read (a refusal or a preview is data, not a transport failure)."""
         # §12 parity with /api/*: a degraded schema (a failed migration) is not trusted
         # for reads OR writes — every /api/* endpoint returns 503 via require_operational,
-        # the curator driver does not start, and the MCP layer must refuse too so an
-        # agent cannot mutate against an unverified schema or grab the lease.
+        # and the MCP layer must refuse too so an agent cannot act against an unverified
+        # schema.
         host = app_ref.app
         if host is not None and getattr(host.state, "degraded", False):
             coro.close()  # the handler body never ran; don't leave it un-awaited
@@ -127,16 +127,12 @@ def build_mcp(app_ref) -> MCPServer:
             return await coro
         except tools.ToolError as exc:
             return {"ok": False, "error": exc.code, "message": exc.message, **exc.payload}
-        except HTTPException as exc:
-            # A reused /api helper (e.g. list_actions' filter parser) may raise 422 —
-            # surface it as structured data, not a transport failure.
-            return {"ok": False, "error": f"http_{exc.status_code}", "message": exc.detail}
 
     # --- reads ---------------------------------------------------------------
     @mcp.tool()
     async def list_instances() -> dict:
-        """List instances with a per-instance freshness envelope, stopped_at and
-        pending_plan (§11). Awaits a fresh snapshot per instance before answering.
+        """List instances with a per-instance freshness envelope (§11). Awaits a fresh
+        snapshot per instance before answering.
         ``execute_js_max_timeout_ms`` is the ceiling every verb's ``timeout_ms`` is clamped to."""
         return await _guarded(tools.list_instances(_host()))
 
@@ -155,10 +151,7 @@ def build_mcp(app_ref) -> MCPServer:
         so pass ``instance`` alongside it to name one window.
 
         Each tab carries ``dup_group``: the normalized address (origin+path) shared by
-        more than one tab in the POST-FILTER output, else null. It is a HINT, not a
-        prediction of the curator's collapse — the curator dedups by the FULL url string
-        and only OUTSIDE main (main is a sink without dedup). ``fav_icon_url`` is not
-        returned."""
+        more than one tab in the POST-FILTER output, else null."""
         return await _guarded(tools.list_tabs(
             _host(), instance=instance, window_id=window_id, url_contains=url_contains,
         ))
@@ -170,39 +163,6 @@ def build_mcp(app_ref) -> MCPServer:
         A compact per-window view, not the per-tab list."""
         return await _guarded(tools.list_windows(_host()))
 
-    @mcp.tool()
-    async def get_rules() -> dict:
-        """List the curation rules (§8)."""
-        return await _guarded(tools.get_rules(_host()))
-
-    @mcp.tool()
-    async def list_actions(
-        kind: str | None = None, pass_id: str | None = None,
-        instance: str | None = None, url: str | None = None, since: int | None = None,
-        deferred: bool | None = None, limit: int | None = None, offset: int | None = None,
-    ) -> dict:
-        """List archive actions with the same filters as GET /api/actions (§10)."""
-        return await _guarded(tools.list_actions(
-            _host(), kind=kind, pass_id=pass_id, instance=instance, url=url,
-            since=since, deferred=deferred, limit=limit, offset=offset,
-        ))
-
-    # --- rule writes (confirm_impact gate) -----------------------------------
-    @mcp.tool()
-    async def upsert_rule(rule: dict, confirm_impact: bool = False) -> dict:
-        """Create/update a rule; momentous changes require confirm_impact=True (§8)."""
-        return await _guarded(tools.upsert_rule(_host(), rule=rule, confirm_impact=confirm_impact))
-
-    @mcp.tool()
-    async def delete_rule(rule_id: int, confirm_impact: bool = False) -> dict:
-        """Delete a rule; always requires confirm_impact=True after the preview (§8)."""
-        return await _guarded(tools.delete_rule(_host(), rule_id=rule_id, confirm_impact=confirm_impact))
-
-    @mcp.tool()
-    async def reset_singleton(rule_id: int) -> dict:
-        """Return a rule's canonical_url reset target (§8/§10)."""
-        return await _guarded(tools.reset_singleton(_host(), rule_id=rule_id))
-
     # --- commands (initiator='mcp' + auth_ctx = MCP session) -----------------
     # "Session epoch": every mutating verb that targets an instance accepts an
     # optional ``expected_session`` — the ``session_id`` the agent just read off
@@ -211,7 +171,7 @@ def build_mcp(app_ref) -> MCPServer:
     # unprotected (fail-open by design).
     @mcp.tool()
     async def open_tab(instance: str, url: str, pinned: bool = False, active: bool = False,
-                       window_id: int | None = None, lease_ttl_s: int | None = None,
+                       window_id: int | None = None,
                        expected_session: str | None = None) -> dict:
         """Open a tab in an instance (§6).
 
@@ -220,31 +180,10 @@ def build_mcp(app_ref) -> MCPServer:
         opened in THAT window, refused with ``no_window`` if it is not a normal,
         non-fullscreen window or has vanished. A server-side cross-check turns an OLD
         extension that ignores the key (dropping the tab in its own window) into the same
-        loud ``no_window``.
-
-        ``lease_ttl_s`` protects the opened url from the curator pass for that many seconds
-        (an ``exemptions`` row — the "owned by the agent" lease). Clamped to the shared
-        30-day ceiling; there is no "forever". A lease that could not be written is
-        reported as ``lease: {ok:false, error}`` — the tab is open either way, so do NOT
-        retry the open on that.
-
-        The lease protects an ADDRESS, not a tab: it is written for the url you asked for
-        and matched against the tab's live url. A REDIRECT therefore drops it —
-        ``https://shop/checkout`` landing on ``/checkout/step-1`` leaves a row that matches
-        nothing, even though ``lease: {ok:true}`` says the write succeeded. After any
-        navigation you did not ask for, read the live url and re-arm with
-        ``set_exemption``.
-
-        ASKING FOR A LEASE ALSO CHANGES HOW AN UNKNOWN ``instance`` FAILS. With
-        ``lease_ttl_s`` the instance is a lease ARGUMENT, judged exactly as ``set_exemption``
-        judges it: an unknown one is a hard ``invalid_request`` BEFORE the tab is opened,
-        nothing sent. WITHOUT it the same call reaches the socket and comes back
-        ``no_connection`` instead. One door, two codes, decided by whether a lease was asked
-        for — expected, and worth knowing before you read the code as a different fault.
-        """
+        loud ``no_window``."""
         return await _guarded(tools.open_tab(
             _host(), instance=instance, url=url, pinned=pinned, active=active,
-            window_id=window_id, lease_ttl_s=lease_ttl_s, auth_ctx=current_mcp_session(),
+            window_id=window_id, auth_ctx=current_mcp_session(),
             expected_session=expected_session,
         ))
 
@@ -289,7 +228,6 @@ def build_mcp(app_ref) -> MCPServer:
         expires still answers ``ok`` with ``matched: false`` — the navigation WAS issued and
         the condition simply never became true, which is a verdict, not a failure.
         A ``timeout_ms`` over the ceiling adds ``clamped: true`` + ``timeout_ms_effective``.
-        A tab ``open_tab`` leased keeps its live lease on the new url: ``lease: {ok, until}``.
 
         ``matched: false`` HAS TWO MEANINGS and your next move differs: either the condition
         never became true (the page is there, the selector is wrong or slower than
@@ -314,7 +252,7 @@ def build_mcp(app_ref) -> MCPServer:
         """Download an http/https url THROUGH THE BROWSER; answers {ok, path, bytes, mime, state, final_url}.
 
         FIXED-function (url is DATA, not code): no execute_js checkbox, no js_audit row — but
-        pause-gated and behind the http/https edge guard, like navigate_tab. The fetch rides the
+        behind the http/https edge guard, like navigate_tab. The fetch rides the
         chosen instance's SESSION COOKIES, which is what gets past the 403 / anti-bot a plain
         curl hits. chrome.downloads is used deliberately: the MCP server runs REMOTELY and cannot
         write the laptop's disk, and streaming the bytes back through the result would bloat the
@@ -347,9 +285,8 @@ def build_mcp(app_ref) -> MCPServer:
         ``was_discarded`` reports whether the reload was a real wake (the tab was discarded) or a
         reload of an already-live tab — note ``wake_tab`` ALWAYS reloads, so on a live tab it is a
         full reload that loses page state, not a no-op; call it in answer to ``tab_discarded``.
-        This is a MUTATION (it reloads), so it is refused while
-        the curator is stopped — but the reload is a FIXED action, so it is neither behind the
-        JS & Debugger checkbox nor audited (like ``navigate_tab``)."""
+        The reload is a FIXED action, so it is neither behind the JS & Debugger checkbox nor
+        audited (like ``navigate_tab``)."""
         return await _guarded(tools.wake_tab(
             _host(), instance=instance, tab_id=tab_id, auth_ctx=current_mcp_session(),
             expected_session=expected_session,
@@ -375,7 +312,7 @@ def build_mcp(app_ref) -> MCPServer:
     @mcp.tool()
     async def focus_tab(instance: str, tab_id: int,
                         expected_session: str | None = None) -> dict:
-        """Focus a tab and raise its window (§6/§10)."""
+        """Focus a tab and raise its window (§6, §14.1)."""
         return await _guarded(tools.focus_tab(
             _host(), instance=instance, tab_id=tab_id, auth_ctx=current_mcp_session(),
             expected_session=expected_session,
@@ -410,7 +347,10 @@ def build_mcp(app_ref) -> MCPServer:
     @mcp.tool()
     async def merge_windows(instance: str, params: dict | None = None,
                             expected_session: str | None = None) -> dict:
-        """Merge windows in an instance (§9)."""
+        """Fold an instance's windows into one (§9); answers ``{ok, result, merged}``.
+
+        Empty ``params`` merges every other normal window into the focused one. The
+        extension enforces the §9 guards at the edge; ``merged`` counts the tabs moved."""
         return await _guarded(tools.merge_windows(
             _host(), instance=instance, params=params, auth_ctx=current_mcp_session(),
             expected_session=expected_session,
@@ -492,8 +432,7 @@ def build_mcp(app_ref) -> MCPServer:
         (default 40000) with ``truncated`` + ``total_bytes``. ``timeout_ms`` sets the evaluation
         deadline — a non-terminating snippet is terminated at it so it cannot leave the debugger
         attached — clamped to EXECUTE_JS_MAX_TIMEOUT_MS and defaulting to CMD_TIMEOUT_MS. Over
-        the ceiling the answer (or the error) adds ``clamped: true`` + ``timeout_ms_effective``.
-        Refused while paused."""
+        the ceiling the answer (or the error) adds ``clamped: true`` + ``timeout_ms_effective``."""
         return await _guarded(tools.execute_js_debugger(
             _host(), instance=instance, tab_id=tab_id, code=code,
             url_at_exec=url_at_exec, timeout_ms=timeout_ms,
@@ -543,7 +482,7 @@ def build_mcp(app_ref) -> MCPServer:
         ``format`` is ``webp`` (default, smallest), ``jpeg`` or ``png``; ``quality`` is 0..100
         (webp/jpeg only). The base64 image is capped at ``max_bytes`` (default ~1.5 MB): a frame
         past the cap is ``precondition_failed`` naming the real size — crop with a selector or raise
-        the cap; the image is never silently truncated. Refused while paused."""
+        the cap; the image is never silently truncated."""
         return await _guarded(tools.screenshot(
             _host(), instance=instance, tab_id=tab_id, selector=selector,
             format=format, quality=quality, max_bytes=max_bytes,
@@ -556,10 +495,9 @@ def build_mcp(app_ref) -> MCPServer:
         """Set a controlled (React/Vue) field's value in ONE call; answers ``{ok, kind}``.
 
         A FIXED injected function, so — unlike execute_js — it needs NO execute_js checkbox
-        and writes no js_audit row (``selector`` and ``value`` are DATA, not source). But it
-        is a WRITE — the value lands in the field as if the user typed it — so it IS gated by
-        the pause/stop switch, like the other mutating verbs; the http/https target guard
-        applies too.
+        and writes no js_audit row (``selector`` and ``value`` are DATA, not source). It is a
+        WRITE — the value lands in the field as if the user typed it; the http/https target
+        guard applies.
 
         The extension writes through the element's NATIVE prototype value setter and fires a
         bubbling ``input`` (plus ``change``), which is what makes a controlled React/Vue input
@@ -585,9 +523,9 @@ def build_mcp(app_ref) -> MCPServer:
         """Click an element by selector in ONE call; answers ``{ok}``.
 
         A FIXED injected function, so — unlike execute_js — it needs NO execute_js checkbox
-        and writes no js_audit row (``selector`` is DATA, not source). But it is a MUTATION —
-        the click lands as if the user pressed the element — so it IS gated by the pause/stop
-        switch, like the other mutating verbs; the http/https target guard applies too.
+        and writes no js_audit row (``selector`` is DATA, not source). It is a MUTATION —
+        the click lands as if the user pressed the element; the http/https target guard
+        applies.
 
         It exists to press buttons on CSP-locked pages (e.g. accounts.spotify.com forbids
         ``eval``): because the click is a chrome.scripting injection it bypasses the page's CSP,
@@ -684,14 +622,13 @@ def build_mcp(app_ref) -> MCPServer:
         For code that legitimately outlives a single command (a long scrape, a slow fetch
         chain) without holding the socket open. ARBITRARY code, so gated EXACTLY like
         execute_js: audited before send, gated by the extension-edge checkbox (§12).
-        Refused while paused.
 
         The code is wrapped fire-and-forget: it runs on in the page after this returns, and
         stashes its outcome under a page global keyed by ``job_id``. Read it with
         ``poll_job(instance, tab_id, job_id)`` — ``state`` walks ``running`` -> ``done`` (with
         ``value``) or ``error`` (with ``message``).
 
-        The gate stops NEW starts, not a RUNNING job: the checkbox and pause refuse the
+        The gate stops NEW starts, not a RUNNING job: the checkbox refuses the
         next start_js/execute_js but cannot abort a job already firing in the page (§12) — a
         wider surface than execute_js. The job always runs as an awaited async body, so its
         audit row always carries ``awaitPromise:true`` (there is no non-await path here).
@@ -753,8 +690,7 @@ def build_mcp(app_ref) -> MCPServer:
         cannot be attached and answers ``debugger_attach``. The curator's own debugger verbs SHARE
         one session per tab: focus emulation runs alongside a capture, a viewport or a trace, and
         ``enabled=false`` ends only the emulation — the debugger detaches when the last of them
-        is stopped. The enable is refused while paused; ``enabled=false`` is teardown and runs
-        under a stop and with the checkbox off."""
+        is stopped. ``enabled=false`` is teardown and runs with the checkbox off."""
         return await _guarded(tools.set_focus_emulation(
             _host(), instance=instance, tab_id=tab_id, enabled=enabled,
             auth_ctx=current_mcp_session(), expected_session=expected_session,
@@ -772,7 +708,7 @@ def build_mcp(app_ref) -> MCPServer:
         ``get_network_request``. Gated by the SINGLE JS & Debugger checkbox (``allow_execute_js``
         in list_instances) EXACTLY like execute_js, and — unlike set_focus_emulation — it writes a
         js_audit row before the send (the durable trace of WHO opened the channel, WHEN and on
-        which tab). Refused while paused.
+        which tab).
 
         Shares the tab's debugger session with set_focus_emulation, set_viewport and start_trace.
         A second start on a capturing tab answers ``precondition_failed`` (already running);
@@ -793,9 +729,7 @@ def build_mcp(app_ref) -> MCPServer:
         A FIXED, DRAINING read of the buffer ``start_ws_capture`` already authorised: no second
         js_audit row, but DATA-BEARING — the frames carry personal data (phones, sums, addresses)
         into your context AND the session transcript, which outlives the task. Read only what you
-        need. NOT refused while paused — unlike start_ws_capture it never touches the browser; it is
-        a passive drain of the in-memory buffer (like list_exemptions), allowed under a stop so an
-        already-captured conversation is not lost to ring eviction while the capture is still open.
+        need.
 
         DRAINING: returned frames are REMOVED, so a repeat read yields only NEW frames (a stream).
         Capped at ``max_bytes`` (default 40000) of summed text payload; frames past the budget stay
@@ -818,7 +752,7 @@ def build_mcp(app_ref) -> MCPServer:
         Pure IDEMPOTENT teardown: disables the Network domain, drops the buffers (WS frames and
         HTTP requests) and releases the debugger, which detaches unless focus emulation, a viewport
         or a trace still holds the tab. A tab with no active capture is an idempotent
-        ``{ok: true}``. NOT gated by the checkbox and NOT refused while paused — teardown must
+        ``{ok: true}``. NOT gated by the checkbox — teardown must
         always be able to run so the «идёт отладка» bar and the anti-bot exposure can always be
         ended. The buffer lives in the MV3 worker, so a worker death loses the capture on its own
         and a later stop is the no-op."""
@@ -835,8 +769,8 @@ def build_mcp(app_ref) -> MCPServer:
         requests, total, omitted, dropped}``.
 
         Only requests made AFTER the capture started are there. A NON-draining read of the
-        in-memory buffer (calling again returns the same rows plus newer ones): no js_audit row,
-        NOT refused while paused — it never reaches the page. Each row is ``{id, method, url, type,
+        in-memory buffer (calling again returns the same rows plus newer ones), no js_audit row.
+        Each row is ``{id, method, url, type,
         status, mime, size, failed, ts}`` without headers, a long url cut; pass ``id`` to
         ``get_network_request`` for headers and body. ``url_contains`` keeps rows whose url
         contains it (case-insensitive). The NEWEST matching rows that fit ``max_bytes`` (default
@@ -860,8 +794,8 @@ def build_mcp(app_ref) -> MCPServer:
         at ``max_bytes`` (default 40000; then ``truncated`` + ``total_bytes``), ``{binary, size}``
         for a binary body, or ``None`` with ``reason`` when the browser no longer has it. The body
         and headers carry the user's data (tokens, cookies, personal data) into your context AND
-        the session transcript — fetch only what you need. Reaches the browser, so refused while
-        paused; no js_audit row (the capture was audited when it started). No capture, or an id
+        the session transcript — fetch only what you need. No js_audit row (the capture was
+        audited when it started). No capture, or an id
         the capture does not hold, is ``precondition_failed``."""
         return await _guarded(tools.get_network_request(
             _host(), instance=instance, tab_id=tab_id, request_id=request_id,
@@ -881,12 +815,12 @@ def build_mcp(app_ref) -> MCPServer:
         cleared — answers ``{ok, width, height, device_scale_factor, mobile}``; an omitted value is
         0, meaning "keep the real one". ``mobile`` emulates a mobile device (meta viewport,
         overlay scrollbars). A repeat call replaces the override. ``screenshot`` of the tab then
-        shows the emulated viewport. Gated by the JS & Debugger checkbox, no js_audit row, refused
-        while paused. While it is on, the «идёт отладка» bar shows and the debugger is detectable
+        shows the emulated viewport. Gated by the JS & Debugger checkbox, no js_audit row.
+        While it is on, the «идёт отладка» bar shows and the debugger is detectable
         by anti-bot scripts — clear it when done.
 
         With neither ``width`` nor ``height``: clears the override and releases the debugger —
-        ``{ok, cleared}``; idempotent, NOT gated by the checkbox and NOT refused while paused. Shares
+        ``{ok, cleared}``; idempotent, NOT gated by the checkbox. Shares
         the tab's debugger session with focus emulation, capture and trace; ``debugger_attach``
         means DevTools or another foreign client holds the tab."""
         return await _guarded(tools.set_viewport(
@@ -904,7 +838,7 @@ def build_mcp(app_ref) -> MCPServer:
         performance_start_trace uses: timeline, JS sampling, screenshots). Reload or drive the page
         after starting to capture a load or an interaction. DATA-BEARING (URLs, scripts,
         screenshots of the page), so gated EXACTLY like start_ws_capture: the JS & Debugger
-        checkbox and a js_audit row before the send. Refused while paused. A second start on a
+        checkbox and a js_audit row before the send. A second start on a
         tracing tab, or a trace the browser refuses, is
         ``precondition_failed``; ``debugger_attach`` means DevTools or another foreign client holds
         the tab. For a background tab, add ``set_focus_emulation(enabled=true)`` — it shares the
@@ -929,7 +863,7 @@ def build_mcp(app_ref) -> MCPServer:
         named ``trace-<tab_id>-<ms>.json``; ``path`` is where it landed. ``timeout_ms`` bounds the
         wait for the trace and the download, clamped to EXECUTE_JS_MAX_TIMEOUT_MS and defaulting
         to it.
-        Teardown: NOT gated by the checkbox and NOT refused while paused; it releases the debugger
+        Teardown: NOT gated by the checkbox; it releases the debugger
         (detached unless focus emulation, a capture or a viewport still holds the tab). No trace
         on the tab — never started, or the debugger detached mid-trace — is
         ``precondition_failed``."""
@@ -939,50 +873,22 @@ def build_mcp(app_ref) -> MCPServer:
             expected_session=expected_session,
         ))
 
-    # --- exemptions: the agent's «не трогать» lease (§10/§11) ----------------
-    @mcp.tool()
-    async def list_exemptions(instance: str | None = None,
-                              include_expired: bool = False) -> dict:
-        """List active «do not touch» exemptions the curator pass honours, optionally for
-        one instance. ``include_expired`` also returns lapsed rows."""
-        return await _guarded(tools.list_exemptions(
-            _host(), instance=instance, include_expired=include_expired,
-        ))
-
-    @mcp.tool()
-    async def set_exemption(instance: str, url: str, ttl_s: int,
-                            reason: str | None = None) -> dict:
-        """Protect ``instance`` + ``url`` from the curator pass for ``ttl_s`` seconds.
-
-        Keyed by (instance, url), so a repeat call REFRESHES the deadline. Clamped to the
-        30-day ceiling — an exemption is never infinite."""
-        return await _guarded(tools.set_exemption(
-            _host(), instance=instance, url=url, ttl_s=ttl_s, reason=reason,
-        ))
-
-    @mcp.tool()
-    async def clear_exemption(instance: str, url: str) -> dict:
-        """Lift an exemption. Idempotent: ``deleted: 0`` when it was already gone."""
-        return await _guarded(tools.clear_exemption(_host(), instance=instance, url=url))
-
     @mcp.tool()
     async def relocate_tab(instance_from: str, instance_to: str,
                            tab_id: int | None = None, tab_ids: list[int] | None = None,
                            expected_session_from: str | None = None) -> dict:
         """Relocate ONE tab (``tab_id``) or a LIST (``tab_ids``) from ``instance_from`` to
-        ``instance_to``, completed synchronously: open the copy in the target and
-        close the source under §7's step-4 guards. Returns ``status:"done"`` on success, or
-        ``status:"half"`` (with a ``reason``) when the source close cannot be completed —
-        the phase-A-only outcome, which the pass's phase B finishes later.
+        ``instance_to``, completed synchronously: open the copy in the target, check it
+        exists, then close the source under the url / notAudible / notPinned guards. Returns
+        ``status:"done"`` on success, or ``status:"half"`` (with a ``reason``) when the copy is
+        open but the source was not closed — nothing finishes it later; re-read ``list_tabs``.
 
         EXACTLY ONE of ``tab_id`` / ``tab_ids`` is required (both/neither, empty, or
         duplicate ids => ``invalid_args``). The single form returns the shape above; the list
-        returns ``{results:[{index, ok, status?, reason?, tab_id_to?, error?}]}`` and ONE
-        shared ``undo_pass_id`` (``mcp-<uuid>``) that reverses the WHOLE batch as a unit
-        (undo counts its units and requires ``confirm_impact`` like a pass). Duplicate
+        returns ``{results:[{index, ok, status?, reason?, tab_id_to?, error?}]}``. Duplicate
         addresses are DEDUPED within the batch and against what the target already holds —
         a dropped item gets ``error:"duplicate"`` (else N sources of one url would make N
-        permanent copies). ``undo_pass_id`` (``mcp-<uuid>``) reverses the relocation.
+        copies).
 
         ``expected_session_from`` pins the SOURCE epoch: a restarted source browser
         refuses the relocation before any copy is opened, and the same epoch is stamped on
@@ -1014,26 +920,6 @@ def build_mcp(app_ref) -> MCPServer:
         were still open."""
         return await _guarded(tools.mark_page_notes_done(_host(), ids=ids))
 
-    # --- pass + pause --------------------------------------------------------
-    @mcp.tool()
-    async def run_pass(dry_run: bool = False) -> dict:
-        """Trigger one curator pass; dry_run returns the plan without writing (§7)."""
-        return await _guarded(tools.run_pass(_host(), dry_run=dry_run))
-
-    @mcp.tool()
-    async def pause(minutes: int | None = None) -> dict:
-        """Stop the curator indefinitely (writes curator_stopped_at + bumps the epoch,
-        §7/§12). `minutes` is accepted for backward compatibility and ignored — the
-        stop lasts until `resume`."""
-        return await _guarded(tools.pause(_host(), minutes=minutes))
-
-    @mcp.tool()
-    async def resume() -> dict:
-        """Start the curator (clears curator_stopped_at, shifts TTL protections, then
-        runs a confirming pass — which also executes an armed over-threshold plan,
-        §7/§12)."""
-        return await _guarded(tools.resume(_host()))
-
     # Create the session manager LAZILY, ONCE, BEFORE the lifespan (§11 trap #1).
     # DNS-rebinding protection off — see the module docstring.
     mcp.streamable_http_app(
@@ -1063,8 +949,6 @@ class _MCPAsgi:
         if scheme.lower() != "bearer" or not secrets.compare_digest(
             token.encode("utf-8", "ignore"), settings.admin_token.encode("utf-8")
         ):
-            # Count the rejection for curator_auth_rejections_total (§12).
-            auth_rejections.incr("mcp_token")
             await PlainTextResponse("missing or invalid bearer token", status_code=401)(
                 scope, receive, send
             )

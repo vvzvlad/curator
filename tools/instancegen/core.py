@@ -245,7 +245,7 @@ def _sh_quote(value: str) -> str:
 
 def bundle_identifier(instance_id: str) -> str:
     """A per-instance CFBundleIdentifier (§13: unique per bundle)."""
-    return f"xyz.tabscurator.instance.{slugify(instance_id)}"
+    return f"xyz.curator.instance.{slugify(instance_id)}"
 
 
 # Apple allows at most THREE integers in CFBundleShortVersionString/CFBundleVersion, while
@@ -457,7 +457,7 @@ def copy_bundle(
 ) -> None:
     """Copy the extension bundle, skipping dev cruft and any source instance.json.
 
-    Used by the universal ``bundle`` build (§9) to materialise the ONE fleet-wide
+    Used by the universal ``bundle`` build (§13) to materialise the ONE fleet-wide
     bundle every instance loads. The repo's own ``extension/`` is only READ here.
 
     With *version* given, the COPY's ``manifest.json`` is stamped with the build identity
@@ -685,11 +685,11 @@ def generate_instance(
     """Materialise one instance's ``.app`` + empty profile under *out_root*.
 
     The whole fleet loads the SINGLE universal bundle built once by ``instancegen bundle``
-    (§9), so this writes only an empty ``--user-data-dir`` and the ``.app`` (launcher +
+    (§13), so this writes only an empty ``--user-data-dir`` and the ``.app`` (launcher +
     Info.plist + icon), with the launcher's ``--load-extension`` pointing at the SHARED
     *bundle_dir*. Instances on the same *bundle_dir* share the ``chrome-extension://`` id
-    (the hash of the load path); nothing depends on it, as no origin is checked (see
-    :mod:`src.api.cors`).
+    (the hash of the load path); nothing depends on it, as the service checks no
+    origin.
 
     The service address and the per-install secret are NOT baked in — the extension gets
     them through the enrollment settings UI, so ``generate`` needs no serviceUrl and no

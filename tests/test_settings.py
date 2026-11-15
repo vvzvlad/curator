@@ -8,40 +8,26 @@ from src.settings import EXT_WAIT_MAX_TIMEOUT_MS, Settings
 
 
 def _base_env(monkeypatch):
-    """Set the two required tokens so only the field under test is unset."""
-    monkeypatch.setenv("METRICS_TOKEN", "metrics-secret")
+    """Set the required token so only the field under test is unset."""
     monkeypatch.setenv("ADMIN_TOKEN", "admin-secret")
 
 
 def test_loads_defaults_from_section4(monkeypatch):
     _base_env(monkeypatch)
     s = Settings(_env_file=None)
-    # Required tokens come through.
-    assert s.metrics_token == "metrics-secret"
+    # Required token comes through.
     assert s.admin_token == "admin-secret"
     # §4 tunable defaults.
-    assert s.idle_minutes == 60
-    assert s.pass_interval_min == 5
-    assert s.tick_ms == 60000
     assert s.heartbeat_ms == 15000
     assert s.cmd_timeout_ms == 20000
     assert s.execute_js_max_timeout_ms == 30000
     assert s.snapshot_timeout_ms == 10000
-    assert s.lease_ttl_ms == 600000
-    assert s.restore_exemption_min == 120
-    assert s.max_actions_per_pass == 20
-    assert s.incomplete_after_min == 15
-    assert s.self_nav_limit == 10
     assert s.state_fresh_ms == 3000
-    assert s.quarantine_ttl_min == 1440
-    assert s.actions_retention_days == 90
     assert s.js_audit_retention_days == 730
-    assert s.main_instance_id == "main"
     assert s.protocol_version == 1
     # Infra defaults.
     assert s.log_level == "INFO"
     assert s.db_path == "data/curator.db"
-    assert s.backup_dir == "data/backups"
     assert s.host == "0.0.0.0"
     assert s.port == 8000
 
@@ -62,48 +48,20 @@ def test_shared_ext_secret_field_is_gone(monkeypatch):
 
 def test_env_overrides_tunables(monkeypatch):
     _base_env(monkeypatch)
-    monkeypatch.setenv("IDLE_MINUTES", "30")
-    monkeypatch.setenv("MAIN_INSTANCE_ID", "primary")
+    monkeypatch.setenv("HEARTBEAT_MS", "30000")
+    monkeypatch.setenv("STATE_FRESH_MS", "5000")
     s = Settings(_env_file=None)
-    assert s.idle_minutes == 30
-    assert s.main_instance_id == "primary"
+    assert s.heartbeat_ms == 30000
+    assert s.state_fresh_ms == 5000
 
 
-def test_missing_metrics_token_fails(monkeypatch):
-    monkeypatch.delenv("METRICS_TOKEN", raising=False)
-    monkeypatch.setenv("ADMIN_TOKEN", "admin-secret")
-    with pytest.raises(ValidationError):
-        Settings(_env_file=None)
-
-
-def test_empty_metrics_token_fails(monkeypatch):
-    monkeypatch.setenv("METRICS_TOKEN", "")
-    monkeypatch.setenv("ADMIN_TOKEN", "admin-secret")
-    with pytest.raises(ValidationError):
-        Settings(_env_file=None)
-
-
-def test_blank_metrics_token_fails(monkeypatch):
-    # A whitespace-only token is just as unusable as an empty one.
-    monkeypatch.setenv("METRICS_TOKEN", "   ")
-    monkeypatch.setenv("ADMIN_TOKEN", "admin-secret")
-    with pytest.raises(ValidationError):
-        Settings(_env_file=None)
-
-
-def test_distinct_tokens_still_load(monkeypatch):
-    _base_env(monkeypatch)
-    assert Settings(_env_file=None).metrics_token == "metrics-secret"
-
-
-# --- ADMIN_TOKEN (§13): required, blank-rejected, must differ from METRICS_TOKEN ---
+# --- ADMIN_TOKEN (§13): required, blank-rejected ------------------------------
 def test_admin_token_loads(monkeypatch):
     _base_env(monkeypatch)
     assert Settings(_env_file=None).admin_token == "admin-secret"
 
 
 def test_missing_admin_token_fails(monkeypatch):
-    monkeypatch.setenv("METRICS_TOKEN", "metrics-secret")
     monkeypatch.delenv("ADMIN_TOKEN", raising=False)
     with pytest.raises(ValidationError):
         Settings(_env_file=None)
@@ -124,20 +82,6 @@ def test_blank_admin_token_fails(monkeypatch):
         Settings(_env_file=None)
 
 
-def test_admin_token_equal_to_metrics_fails_at_startup(monkeypatch):
-    # §13/§12: ADMIN_TOKEN opens /admin (enrollment approvals, revocation). METRICS_TOKEN
-    # lives in a plaintext scrape config in git; making ADMIN_TOKEN equal to it would let
-    # that read-only scrape credential open /admin. A misconfigured credential must fail
-    # at startup, and the error must attach to admin_token so the env var is named.
-    monkeypatch.setenv("METRICS_TOKEN", "shared-secret")
-    monkeypatch.setenv("ADMIN_TOKEN", "shared-secret")
-    with pytest.raises(ValidationError) as ei:
-        Settings(_env_file=None)
-    msg = str(ei.value)
-    assert "METRICS_TOKEN" in msg
-    assert any(err["loc"] == ("admin_token",) for err in ei.value.errors())
-
-
 @pytest.mark.parametrize("value", [None, "", "   "])
 def test_groq_api_key_is_required_like_the_tokens(monkeypatch, value):
     # Missing, empty or blank all fail at startup and name the variable.
@@ -156,18 +100,6 @@ def test_enroll_window_min_default_and_override(monkeypatch):
     assert Settings(_env_file=None).enroll_window_min == 10
     monkeypatch.setenv("ENROLL_WINDOW_MIN", "25")
     assert Settings(_env_file=None).enroll_window_min == 25
-
-
-def test_max_actions_per_pass_env_and_floor(monkeypatch):
-    # §7: the ONLY mass-action brake. Env-tunable; ge=1 because a 0 threshold would
-    # defer every non-empty pass forever (config that means "never run").
-    _base_env(monkeypatch)
-    assert Settings(_env_file=None).max_actions_per_pass == 20
-    monkeypatch.setenv("MAX_ACTIONS_PER_PASS", "5")
-    assert Settings(_env_file=None).max_actions_per_pass == 5
-    monkeypatch.setenv("MAX_ACTIONS_PER_PASS", "0")
-    with pytest.raises(ValidationError):
-        Settings(_env_file=None)
 
 
 # --- build identity: stamped by the image build, honest when it is not -------
@@ -210,8 +142,7 @@ def test_blank_build_revision_reads_as_unknown_not_as_an_empty_string(monkeypatc
 @pytest.mark.parametrize(
     "var,value,why",
     [
-        # 0 refuses every /ext handshake BEFORE accept(): the whole fleet drops out of
-        # curation and the only trace is a rejections counter.
+        # 0 refuses every /ext handshake BEFORE accept(): the whole fleet drops out.
         ("ENROLL_PREAUTH_MAX", "0", "kills /ext"),
         ("ENROLL_PREAUTH_MAX", "-1", "kills /ext"),
         # 0 arms an already-closed window (arm_enroll_window silently floors it to 1).
@@ -276,7 +207,7 @@ def test_execute_js_max_timeout_is_configurable_and_refuses_a_useless_value(monk
 
     It exists because ONE global CMD_TIMEOUT_MS cannot serve both an ordinary command and
     a verb that waits by definition: raising the global would hand every command a
-    30-second wedge budget, which is how one hung tab stalls a whole pass.
+    30-second wedge budget, which is how one hung tab wedges a caller.
 
     0 / negative is a startup failure rather than a silent floor: it would make every
     async execute_js and every wait_for fail instantly, i.e. config that quietly disables

@@ -3,8 +3,6 @@
 Contract (every clause is measured on python:3.11-slim / libsqlite3 3.46.1 — see
 docs/architecture.md §4 "Слой доступа к БД"):
 
-* Before the first step, take a ``VACUUM INTO`` safety copy (only when there is
-  existing schema to protect — a version-0 DB has nothing to lose).
 * Each step runs under an explicit ``BEGIN IMMEDIATE``. ``PRAGMA user_version`` is
   re-read INSIDE that transaction and the step is applied ONLY if the version is
   still behind — so two containers of a rolling redeploy never re-apply a step and
@@ -13,7 +11,7 @@ docs/architecture.md §4 "Слой доступа к БД"):
 * A ``user_version`` GREATER than ``MAX_VERSION`` means the service rolled back
   onto a DB migrated by newer code: enter degraded mode, do not touch the schema.
 * Any failure rolls back the step and enters degraded mode; the runner never
-  crashes startup (§4/§12: degraded serves /healthz + /metrics, refuses /ext and
+  crashes startup (§4/§12: degraded serves /healthz, refuses /ext, /mcp and
   mutating /api/*).
 """
 
@@ -22,7 +20,6 @@ from dataclasses import dataclass
 
 from loguru import logger
 
-from src.db import backup
 from src.db.schema import MAX_VERSION, STEPS
 
 # Explicit busy_timeout so a concurrent runner's BEGIN IMMEDIATE waits for the
@@ -44,15 +41,12 @@ def _current_version(conn: sqlite3.Connection) -> int:
 
 def migrate(
     conn: sqlite3.Connection,
-    db_path: str,
-    backup_dir: str,
     steps: list[tuple[int, list[str]]] | None = None,
     max_version: int | None = None,
 ) -> MigrationResult:
     """Run pending migration steps on ``conn`` (isolation_level=None expected).
 
-    ``conn`` must be the dedicated writer connection. ``db_path``/``backup_dir``
-    are used for the pre-migration safety copy. Returns a :class:`MigrationResult`;
+    ``conn`` must be the dedicated writer connection. Returns a :class:`MigrationResult`;
     it never raises for a migration problem — it reports degraded instead.
     """
     # Sentinel defaults (never a mutable module-level list as a default arg).
@@ -73,21 +67,6 @@ def migrate(
         )
         logger.error("migration degraded: {}", reason)
         return MigrationResult(ok=False, degraded=True, reason=reason, final_version=start_version)
-
-    # Safety copy before the first mutation — ONLY when a step will actually run.
-    # A version-0 DB has no schema worth protecting; a DB already at max_version
-    # applies no step, so a copy there would run a full VACUUM INTO on EVERY boot,
-    # delaying /healthz behind Traefik and evicting nightly copies from KEEP_LAST.
-    if 0 < start_version < max_version:
-        try:
-            path = backup.run_backup(db_path, backup_dir)
-            logger.info("pre-migration safety copy: {}", path)
-        except Exception as exc:  # noqa: BLE001 - cannot migrate without a safety net
-            reason = f"pre-migration backup failed: {exc}"
-            logger.error("migration degraded: {}", reason)
-            return MigrationResult(
-                ok=False, degraded=True, reason=reason, final_version=start_version
-            )
 
     for target, statements in steps:
         try:

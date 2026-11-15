@@ -51,36 +51,9 @@ test: install ## Run the test suite (auto-creates .venv if missing)
 run: install ## Run the application (auto-creates .venv if missing)
 	$(PY) main.py
 
-# --- Prometheus alert rules (§12) --------------------------------------------
-# `check rules` validates the schema (Prometheus and vmalert reject the whole file
-# on one unknown field), `test rules` runs the fire/stay-quiet cases in
-# deploy/alerts_test.yml. A missing promtool skips with exit 0, except under CI=true,
-# where it is a hard failure.
-.PHONY: alerts
-alerts: ## Validate deploy/alerts.yml (promtool check + test rules)
-	@command -v promtool >/dev/null 2>&1 || { \
-		echo "promtool not found — alert rules NOT validated."; \
-		echo "  install: brew install prometheus   (or use the prometheus/promtool release tarball)"; \
-		test "$(CI)" != "true" || { echo "CI=true: refusing to skip."; exit 1; }; \
-		exit 0; \
-	}; \
-	promtool check rules deploy/alerts.yml && \
-	promtool test rules deploy/alerts_test.yml
-
-# --- Startpage (Vue 3 + Vite, §10) -------------------------------------------
-# Independent Node toolchain under startpage/, built INTO extension/startpage. The
-# build MUST precede the gates + vitest (the render smoke test loads the built
-# bundle). Kept separate from the Python `test` target.
-.PHONY: startpage
-startpage: ## Build the startpage, run the §10 build gates, then the vitest suite
-	cd startpage && (npm ci || npm install)
-	cd startpage && npm run build
-	cd startpage && npm run gates
-	cd startpage && npm test
-
 # --- Instance generator (§13) ------------------------------------------------
 # Two steps; neither carries a token or a service address — both are entered per
-# profile in the extension's enrollment UI (§7/§13). See tools/README.md.
+# profile in the extension's enrollment UI (§6/§13). See tools/README.md.
 #
 # 1) Build the ONE universal bundle the whole fleet loads. No signing key: the
 #    chrome-extension:// id is the load-path hash and nothing reads it.
@@ -90,7 +63,6 @@ bundle: install ## Build the shared universal bundle (vars: OUT)
 	$(PY) -m tools.generate_instance bundle --out "$(OUT)"
 
 # 1a) REBUILD the bundle the browser is already loading, in one command:
-#     startpage build + §10 gates + vitest, then the bundle copy on top of it.
 #       make dev-bundle            # OUT defaults to dist/ — the dir loaded unpacked
 #       make dev-bundle OUT=~/dist
 #
@@ -104,7 +76,7 @@ bundle: install ## Build the shared universal bundle (vars: OUT)
 #     The tracked extension/manifest.json is never rewritten.
 dev-bundle: OUT ?= dist
 .PHONY: dev-bundle
-dev-bundle: startpage install ## Rebuild the bundle the browser loads, in place (vars: OUT, default dist)
+dev-bundle: install ## Rebuild the bundle the browser loads, in place (vars: OUT, default dist)
 	$(PY) -m tools.generate_instance bundle --out "$(OUT)" --force
 
 # 2) Wrap that shared bundle in a per-instance .app + empty profile. NO extension copy

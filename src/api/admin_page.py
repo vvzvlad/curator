@@ -41,7 +41,6 @@ from starlette.responses import JSONResponse, RedirectResponse, Response
 
 from src.api import admin_session
 from src.api.admin import require_admin
-from src.api.auth_metrics import auth_rejections
 from src.api.guards import (
     MAX_UNAUTHENTICATED_BODY_BYTES,
     _bearer_token,
@@ -67,12 +66,6 @@ _CSP = (
 # templates/ ships inside the image (Dockerfile copies it). This module is src/api/…, so the
 # repo root — and templates/ under it — is two parents up. Resolved once.
 _TEMPLATES_DIR = Path(__file__).resolve().parents[2] / "templates"
-
-# The ``curator_auth_rejections_total{reason}`` label for a FAILED ADMIN_TOKEN login — the
-# brute-force signal, kept apart from the ambient ``admin_session`` (see login_submit).
-# deploy/alerts.yml keys ``curator-admin-token-bruteforce`` on this exact string.
-ADMIN_BAD_TOKEN_REASON = "admin_bad_token"
-
 
 class AdminSecurityHeadersMiddleware:
     """Stamp ``X-Content-Type-Options: nosniff`` and ``Cache-Control: no-store`` on EVERY
@@ -211,10 +204,6 @@ async def admin_page(request: Request) -> Response:
 
     ``303 See Other``: a temporary, GET-only substitution that a client must not remember
     (unlike 301/308). ``Cache-Control: no-store`` covers the redirect too.
-
-    The rejection is still counted by ``require_admin`` under ``admin_session``, the
-    ambient label with no alert rule (tests/test_deploy_alerts.py); only a wrong token
-    POSTed to ``login_submit`` counts as ``admin_bad_token``.
     """
     try:
         await require_admin(request)
@@ -283,17 +272,12 @@ async def login_submit(request: Request) -> Response:
     cookie, and the endpoint answers 200. A wrong/empty token is a flat 401. Not behind
     ``require_admin`` (this is how you AUTHENTICATE) and not behind ``require_operational``
     (you may log in to read while degraded); it touches no DB.
-
-    A failure is counted under its OWN reason, :data:`ADMIN_BAD_TOKEN_REASON`, not the
-    ambient ``admin_session`` that ticks on every console open before login, so
-    ``curator-admin-token-bruteforce`` (deploy/alerts.yml) can key on real guesses.
     """
     submitted = await _submitted_token(request)
     expected = request.app.state.settings.admin_token
     if not secrets.compare_digest(
         submitted.encode("utf-8", "ignore"), expected.encode("utf-8")
     ):
-        auth_rejections.incr(ADMIN_BAD_TOKEN_REASON)
         raise HTTPException(status_code=401, detail="invalid admin token")
 
     session_id = admin_session.create(request.app)

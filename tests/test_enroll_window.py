@@ -11,7 +11,7 @@ from src.db.settings_store import get_setting, set_setting
 
 
 async def _make_db(tmp_path) -> Database:
-    db = Database(str(tmp_path / "curator.db"), str(tmp_path / "backups"))
+    db = Database(str(tmp_path / "curator.db"))
     await db.open()
     assert not db.degraded
     return db
@@ -19,7 +19,7 @@ async def _make_db(tmp_path) -> Database:
 
 async def test_arm_clamps_an_absurd_window_length(tmp_path):
     # A huge ENROLL_WINDOW_MIN would make the window effectively always-open and void
-    # the short-window guarantee; arm clamps to ENROLL_WINDOW_MAX_MIN (mirrors pause).
+    # the short-window guarantee; arm clamps to ENROLL_WINDOW_MAX_MIN.
     db = await _make_db(tmp_path)
     try:
         now = 1_000

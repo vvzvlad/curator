@@ -5,7 +5,7 @@ from src.db.settings_store import get_setting, set_setting
 
 
 async def _make_db(tmp_path) -> Database:
-    db = Database(str(tmp_path / "curator.db"), str(tmp_path / "backups"))
+    db = Database(str(tmp_path / "curator.db"))
     await db.open()
     assert not db.degraded
     return db

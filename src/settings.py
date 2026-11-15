@@ -1,11 +1,9 @@
 """Application configuration — the single source of truth for every ENV knob.
 
-Every value comes from the environment (or `.env`); nothing is hardcoded. The
-table below mirrors §4 "Конфигурация (ENV)" of docs/architecture.md verbatim:
-non-secret tunables carry the §4 defaults, self-hosted/infra paths carry a
-dev-friendly default under data/, and the two tokens (ADMIN_TOKEN, METRICS_TOKEN)
-and GROQ_API_KEY are REQUIRED with no default and reject an empty/blank string as well
-as a missing variable (§4: "обязателен, пустой = отказ старта").
+Every value comes from the environment (or `.env`); nothing is hardcoded. Non-secret
+tunables carry the §4 defaults, the DB path carries a dev-friendly default under data/,
+and ADMIN_TOKEN and GROQ_API_KEY are REQUIRED with no default and reject an empty/blank
+string as well as a missing variable (§4: "обязателен, пустой = отказ старта").
 """
 
 from pydantic import Field, field_validator
@@ -45,10 +43,6 @@ class Settings(BaseSettings):
     # sha256 is ever stored, so a DB-only leak yields hashes, not usable credentials. It is
     # NOT the rejected option B ("the client sends a secretHash"), under which the stored
     # value would itself be the bearer credential and a DB leak would hand over the fleet.
-    # METRICS_TOKEN is a separate read-only token for /metrics (§12: it lives in git
-    # plaintext scrape configs, so it must never be able to touch anything but /metrics),
-    # and ADMIN_TOKEN must DIFFER from it. Both are validated below.
-    metrics_token: str = Field(min_length=1)
     admin_token: str = Field(min_length=1)
     # The Groq key POST /api/transcribe sends to Whisper to turn a voice note into text
     # (§16 item 26). Required like the tokens: a voice note is part of the page-notes
@@ -56,16 +50,13 @@ class Settings(BaseSettings):
     groq_api_key: str = Field(min_length=1)
 
     # --- §4 tunables (non-secret): defaults are the architecture's numbers -------
-    idle_minutes: int = 60
-    pass_interval_min: int = 5
-    tick_ms: int = 60000
     heartbeat_ms: int = 15000
     cmd_timeout_ms: int = 20000
     # The CEILING on a caller-supplied per-command budget, for the verbs that legitimately
     # need longer than CMD_TIMEOUT_MS: an async execute_js awaiting a fetch, and the
     # polling verbs (wait_for, navigate_tab's waitUntil) which are ALL wait by definition.
     # A single global CMD_TIMEOUT_MS cannot serve both — raising it would give every
-    # ordinary command a 30-second wedge budget, which is how one hung tab stalls a pass.
+    # ordinary command a 30-second wedge budget, which is how one hung tab wedges a caller.
     # So the caller names its own timeout and this clamps it; a caller that names nothing
     # keeps CMD_TIMEOUT_MS exactly as before. ge=1 because 0/negative would make every such
     # call fail instantly, i.e. config that silently disables the feature.
@@ -77,15 +68,8 @@ class Settings(BaseSettings):
     # Failing at STARTUP, per AGENTS.md, is the loud version of the same refusal.
     execute_js_max_timeout_ms: int = Field(default=30000, ge=1, le=EXT_WAIT_MAX_TIMEOUT_MS)
     snapshot_timeout_ms: int = 10000
-    lease_ttl_ms: int = 600000
-    restore_exemption_min: int = 120
-    incomplete_after_min: int = 15
-    self_nav_limit: int = 10
     state_fresh_ms: int = 3000
-    quarantine_ttl_min: int = 1440
-    actions_retention_days: int = 90
     js_audit_retention_days: int = 730
-    main_instance_id: str = "main"
     protocol_version: int = 1
     # Enrollment window length (§13). A per-open window during which an operator can
     # approve pending enroll requests; compared against "now" AT READ TIME (no timer),
@@ -108,28 +92,13 @@ class Settings(BaseSettings):
     # no TLS session), so a flood of opened-but-silent sockets cannot exhaust memory or
     # TLS sessions. A live authenticated connection releases its slot on a successful
     # hello, so this bounds only the pre-auth window, not the connected fleet.
-    # ge=1: 0 refuses EVERY /ext handshake before accept() — the whole fleet drops out of
-    # curation with only `curator_auth_rejections_total{reason="capacity"}` to show for it.
+    # ge=1: 0 refuses EVERY /ext handshake before accept() — the whole fleet drops out
+    # with nothing to show for it but refused handshakes.
     enroll_preauth_max: int = Field(default=128, ge=1)
-    # The ONLY mass-action brake (§7). A real pass whose countable plan — phase-A
-    # relocations + closes — exceeds this does not execute them: it arms the
-    # ``resume_pending`` latch with the current plan and waits for ONE confirming click
-    # (POST /api/run_pass {confirm_pending} or the resume button). Cause-agnostic by
-    # design: whatever made the plan big (a restored backup, a lowered IDLE_MINUTES, a
-    # clean DB turning eligible all at once, a fat-fingered rule), the damage arrives as
-    # "too many actions in one pass", and that is the thing gated. Phase-B completions
-    # are NOT counted — they are the second half of already-approved work. ge=1: 0
-    # would defer every non-empty pass forever.
-    max_actions_per_pass: int = Field(default=20, ge=1)
 
     # --- Non-secret infra defaults ----------------------------------------------
     log_level: str = "INFO"
     db_path: str = "data/curator.db"  # all mutable state lives under data/
-    # Backups live under data/ beside the DB — one volume for all mutable state, in
-    # prod BACKUP_DIR=/app/data/backups (deploy/DEPLOY.md §5). They therefore share
-    # free space with the DB; `curator-backup-stale` is the alert that surfaces a
-    # copy that stopped landing.
-    backup_dir: str = "data/backups"
     host: str = "0.0.0.0"
     port: int = 8000
 
@@ -162,7 +131,7 @@ class Settings(BaseSettings):
         # whitespace-only value) to the same word an unset variable gives.
         return v.strip() or UNKNOWN_REVISION
 
-    @field_validator("metrics_token", "admin_token", "groq_api_key")
+    @field_validator("admin_token", "groq_api_key")
     @classmethod
     def _reject_blank_token(cls, v: str) -> str:
         # Field(min_length=1) already rejects a missing var and the empty string,
@@ -172,29 +141,8 @@ class Settings(BaseSettings):
             raise ValueError("must not be empty or blank")
         return v
 
-    @field_validator("admin_token")
-    @classmethod
-    def _must_differ_from_metrics_token(cls, v: str, info) -> str:
-        # ADMIN_TOKEN opens /admin (enrollment approvals, revocation — §13), /api/* (as
-        # the human/agent caller) and /mcp. METRICS_TOKEN is the plaintext scrape
-        # credential that lives in git (§12). If ADMIN_TOKEN equals METRICS_TOKEN, that
-        # plaintext scrape credential now opens /admin, /api/* and /mcp too — a
-        # "decorative separation" that looks configured while protecting nothing. It
-        # would also collapse the compare_digest bearer check: an empty/whitespace Bearer
-        # never matches a non-empty token, but a credential SHARED with metrics does. Fail
-        # at startup (project convention: a misconfigured credential never starts).
-        # ``metrics_token`` is declared before ``admin_token``, so it is already validated
-        # in ``info.data``; if it failed its own validation it is absent and there is
-        # nothing to compare against.
-        metrics = info.data.get("metrics_token")
-        if metrics is not None and v == metrics:
-            raise ValueError(
-                "must differ from METRICS_TOKEN — ADMIN_TOKEN opens /admin (enrollment, "
-                "revocation); METRICS_TOKEN is the read-only credential that lives in a "
-                "plaintext scrape config, so reusing it here would expose /admin"
-            )
-        return v
-
+    # A variable this class does not declare is never read, from the environment or from
+    # `.env`: a leftover value for a knob that no longer exists is ignored, not a failure.
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
 

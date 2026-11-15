@@ -31,11 +31,9 @@ from starlette.requests import Request
 from starlette.responses import JSONResponse
 
 from src.api import admin_session
-from src.api.auth_metrics import auth_rejections
 from src.api.guards import (
     Caller,
     _bearer_token,
-    read_force_body,
     require_api_caller,
     require_operational,
     require_same_origin,
@@ -43,7 +41,6 @@ from src.api.guards import (
 from src.curator.enroll import arm_enroll_window, close_enroll_window, read_enroll_window
 from src.db import queries
 from src.db.queries import revoke_instance
-from src.db.queries import RevokeMainRefused
 
 
 def _now_ms() -> int:
@@ -55,7 +52,7 @@ async def require_admin(request: Request) -> Caller:
 
     Accepts EITHER credential:
 
-    * **(a) ``Authorization: Bearer <ADMIN_TOKEN>``** — curl / MCP / the startpage agent. Delegated to :func:`require_api_caller` (missing/invalid Bearer →
+    * **(a) ``Authorization: Bearer <ADMIN_TOKEN>``** — curl / MCP / the agent. Delegated to :func:`require_api_caller` (missing/invalid Bearer →
       401, an instance secret → an instance :class:`Caller` we reject with 401, a DB outage
       → 503) and narrowed to ``kind=='admin'``. A Bearer request carries NO ambient cookie,
       so browsers cannot auto-send it cross-site — it therefore SKIPS the CSRF gate (acc 7).
@@ -98,7 +95,6 @@ async def require_admin(request: Request) -> Caller:
         return caller
 
     # Neither a Bearer nor a valid session cookie → 401 (acc 1). No body leak.
-    auth_rejections.incr("admin_session")
     raise HTTPException(status_code=401, detail="admin authentication required")
 
 
@@ -106,25 +102,12 @@ async def require_admin(request: Request) -> Caller:
 async def list_instances(request: Request) -> JSONResponse:
     """``GET /admin/instances`` — every instance, all statuses (read-only, degraded-ok).
 
-    Unlike the curator's active-only reads, this shows revoked rows too so the operator
-    can see a revoked MAIN awaiting re-enrolment or a retired browser.
-
-    The body also names the configured MAIN (``main_instance_id``). It is not a property of
-    any row — MAIN is service configuration (``MAIN_INSTANCE_ID``), and the id it names may
-    have no row at all — so a caller cannot derive it from the list, and the console could
-    do neither of the two things it needs it for: MARK the MAIN row, and explain a MAIN
-    revoke BEFORE it is sent. Disclosing it costs nothing: this endpoint is
-    ADMIN-only, and the same id is already in every ``/admin/instances`` row an operator
-    can revoke.
+    Unlike the MCP's active-only reads, this shows revoked rows too so the operator can
+    see a retired browser.
     """
     await require_admin(request)
     rows = await request.app.state.db.read(queries.list_instances)
-    return JSONResponse(
-        {
-            "instances": rows,
-            "main_instance_id": request.app.state.settings.main_instance_id,
-        }
-    )
+    return JSONResponse({"instances": rows})
 
 
 async def _close_live_socket(app, instance_id: str) -> None:
@@ -148,34 +131,21 @@ async def _close_live_socket(app, instance_id: str) -> None:
 
 
 async def revoke(request: Request) -> JSONResponse:
-    """``POST /admin/instances/{id}/revoke`` — revoke an instance (§5, acceptance 9).
+    """``POST /admin/instances/{id}/revoke`` — revoke an instance (§5).
 
-    Body optional ``{replacement}``. Calls :func:`revoke_instance` in one write
-    txn (which also audits on success), maps :class:`RevokeMainRefused` → 409 (revoking
-    MAIN needs ``replacement == the current MAIN``, acc 9) and a no-such-row → 404, then —
-    AFTER commit — best-effort closes the live socket. Returns ``{instance_id, status}``.
+    Calls :func:`revoke_instance` in one write txn (which also audits on success), maps a
+    no-such-row → 404, then — AFTER commit — best-effort closes the live socket. Returns
+    ``{instance_id, status}``.
     """
     await require_admin(request)
     require_operational(request)
-    body = await read_force_body(request)
-    replacement = body.get("replacement")
-    if replacement is not None and not isinstance(replacement, str):
-        raise HTTPException(status_code=400, detail="replacement must be a string")
 
     instance_id = request.path_params["instance_id"]
     now = _now_ms()
-    settings = request.app.state.settings
 
     def _txn(c: sqlite3.Connection):
-        result = revoke_instance(
-            c,
-            instance_id,
-            now=now,
-            main_instance_id=settings.main_instance_id,
-            replacement=replacement,
-        )
-        # Audit ONLY a real revoke (a 404 no-op writes nothing). The MAIN refusal raises
-        # before any write, so it never reaches here.
+        result = revoke_instance(c, instance_id, now=now)
+        # Audit ONLY a real revoke (a 404 no-op writes nothing).
         if result.revoked:
             queries.insert_admin_audit(
                 c,
@@ -183,17 +153,10 @@ async def revoke(request: Request) -> JSONResponse:
                 action="revoke",
                 initiator="admin",
                 instance_id=instance_id,
-                detail=json.dumps({"replacement": replacement, "was_main": result.was_main}),
             )
         return result
 
-    try:
-        result = await request.app.state.db.write(_txn)
-    except RevokeMainRefused:
-        raise HTTPException(
-            status_code=409,
-            detail="revoking MAIN requires replacement == the current MAIN_INSTANCE_ID",
-        )
+    result = await request.app.state.db.write(_txn)
     if not result.revoked:
         raise HTTPException(status_code=404, detail="no such instance")
 

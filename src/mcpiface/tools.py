@@ -2,55 +2,32 @@
 
 Every handler is a plain ``async def`` taking the HOST app (for ``app.state.db`` /
 ``ext_registry`` / ``settings``) plus its tool arguments, so each can be unit-tested
-directly without an MCP client or a socket. NOTHING here reimplements state, rules,
-command, pass or pause logic — the handlers only call the reused functions:
+directly without an MCP client or a socket. The handlers only call the reused functions:
 
-* reads     -> :mod:`src.db.state`, :mod:`src.rules.access`, :mod:`src.api.actions`
-* freshness -> :func:`src.api.freshness.ensure_fresh` fanned across the active fleet
-  (the BLOCKING-fresh class §6, same as restore/preview/reset — NOT ``/api/state``'s
-  detached kick), so ``list_tabs`` / ``list_instances`` return a mirror the agent has
+* reads     -> :mod:`src.db.state`
+* freshness -> :func:`src.api.freshness.ensure_fresh` fanned across the active fleet, so
+  ``list_tabs`` / ``list_instances`` / ``list_windows`` return a mirror the agent has
   just refreshed rather than one of arbitrary age
-* rules CRUD + the SAME ``confirm_impact`` gate -> :mod:`src.api.rules`
 * commands  -> :func:`src.ext.commands.send_command` (``initiator='mcp'`` + ``auth_ctx``)
-* relocate  -> BOTH phases synchronously: open the copy, then close the source
-  under the step-4 guards; degrades to the phase-A-only ``half`` when the source
-  close cannot be completed (the pass's phase B / reconcile finishes it later)
-* run_pass  -> :func:`src.curator.runner.run_pass`
-* pause     -> :mod:`src.curator.pause` (settings write + ``lease.bump_epoch``)
+* relocate  -> open the copy, check it, then close the source, in one call
 * page notes -> :mod:`src.db.page_notes`
-
-§12: a stopped system REFUSES mutating verbs. Reads and ``pause`` / ``resume`` are
-never gated; ``run_pass`` handles the stop itself (a dry_run is never muted — looking
-at the plan is exactly why the stop is pressed).
 """
 
 from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 import time
 from collections import Counter
-from types import SimpleNamespace
+from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
-from starlette.exceptions import HTTPException
-
-from src.api import actions as actions_api
-from src.api import exemptions as exemptions_api
-from src.api import instances as instances_api
-from src.api import pause as pause_api
-from src.api import rules as rules_api
 from src.api.freshness import ERROR, ensure_fresh
-from src.curator import pause as pause_ops
-from src.curator import runner
 from src.db import state as state_read
 from src.db import page_notes as page_notes_db
-from src.db.actions import insert_action, normalize_url, set_action_status
-from src.db.settings_store import get_setting
-from src.db.tab_leases import get_tab_lease, upsert_tab_lease
 from src.ext import protocol
 from src.ext.commands import CommandError, send_command
-from src.rules import access as rules_access
 
 
 def _now_ms() -> int:
@@ -224,36 +201,13 @@ def _wait_budget_ms(app, wait_ms: int) -> int:
 class ToolError(Exception):
     """A tool refused or failed in a way the agent must see (returned, not raised
     out of the transport). ``code`` is a short machine string; ``payload`` carries
-    any structured context (a preview, a pause deadline)."""
+    any structured context (the clamp note of a cut budget)."""
 
     def __init__(self, code: str, message: str, payload: dict | None = None) -> None:
         self.code = code
         self.message = message
         self.payload = payload or {}
         super().__init__(f"{code}: {message}")
-
-
-# --- stop gate (§12) ---------------------------------------------------------
-async def _ensure_not_paused(app) -> None:
-    """Raise :class:`ToolError` while the emergency stop is armed (§12).
-
-    THE LINE THE GATE ACTUALLY DRAWS — and the message must say the same thing, because a
-    refusal that misdescribes itself sends the reader looking for a bug: everything that
-    REACHES THE BROWSER or writes persistent state is refused. That is every command verb
-    (including the observing ones, ``get_text`` / ``wait_for``: they inject into pages and
-    park the MV3 worker in a poll loop for up to a minute, which is exactly the "stop
-    touching my browser" the stop means) plus the rule and exemption writers. What is NOT
-    gated is a read that never leaves the DB — ``list_exemptions`` and friends — because
-    looking at the state is precisely why one presses stop.
-    """
-    since = await app.state.db.read(pause_ops.read_stopped_at)
-    if since is not None:
-        raise ToolError(
-            "stopped",
-            "the curator is stopped; verbs that touch the browser or write state are "
-            "refused until resume",
-            {"stopped_at": since},
-        )
 
 
 # --- reads -------------------------------------------------------------------
@@ -266,22 +220,18 @@ async def _freshen_fleet(app) -> dict:
     to a mutating verb so a command minted against a now-dead session is refused
     (``stale_session``) instead of closing the wrong tab after a browser restart.
 
-    ``list_tabs`` / ``list_instances`` join the restore/preview/reset (blocking-fresh)
-    class (§6), NOT ``/api/state``'s detached kick: an agent that acts on a mirror of
-    arbitrary age re-opens a tab a human opened three minutes ago — permanently, in
-    ``main`` where there is no dedup (§11). So we WAIT for a fresh snapshot instead of
-    firing one and reading the stale mirror immediately.
+    An agent that acts on a mirror of arbitrary age re-opens a tab a human opened three
+    minutes ago. So we WAIT for a fresh snapshot instead of firing one and reading the
+    stale mirror immediately.
 
-    Instance set is :func:`known_instance_ids` (every ``status='active'`` instance —
-    the same set preview fans over), NOT "only connected": ``ensure_fresh`` itself
-    reports ``disconnected`` for an instance without a live socket, whereas a
-    connected-only set would silently DROP an instance whose DB row is a stale
-    ``connected=0`` and hide it from the agent entirely.
+    Instance set is every ``status='active'`` instance, NOT "only connected":
+    ``ensure_fresh`` itself reports ``disconnected`` for an instance without a live
+    socket — which is also how an instance whose owner switched agent access off in the
+    extension reads — whereas a connected-only set would silently DROP an instance whose
+    DB row is a stale ``connected=0`` and hide it from the agent entirely.
 
-    Fanned out CONCURRENTLY with ONE ``SNAPSHOT_TIMEOUT_MS`` budget each (the concurrent-
-    with-budget shape of the preview fan-out in :mod:`src.api.rules`; here deliberately
-    hardened with ``return_exceptions=True``, which the preview does not use): each call
-    only awaits its own socket and polls its own reader connection, so N wedged instances
+    Fanned out CONCURRENTLY with ONE ``SNAPSHOT_TIMEOUT_MS`` budget each: each call only
+    awaits its own socket and polls its own reader connection, so N wedged instances
     cost ONE budget of wall time, not N.
 
     ``return_exceptions=True`` is MANDATORY: ``ensure_fresh`` awaits ``db.read`` unwrapped,
@@ -295,7 +245,7 @@ async def _freshen_fleet(app) -> dict:
     ``reason`` names WHY (``disconnected`` / ``timeout`` / ``error``) so the agent can act.
     """
     db, settings, registry = app.state.db, app.state.settings, app.state.ext_registry
-    known = sorted(await db.read(rules_access.known_instance_ids))
+    known = [i["id"] for i in await db.read(state_read._read_instances)]
     results = await asyncio.gather(
         *(
             ensure_fresh(registry, db, iid, settings, budget_ms=settings.snapshot_timeout_ms)
@@ -356,61 +306,46 @@ async def _freshen_fleet(app) -> dict:
 
 
 async def list_instances(app) -> dict:
-    """Per-instance freshness + ``stopped_at`` + ``resume_pending`` + ``pending_plan`` (§11).
+    """Per-instance freshness envelope + the timeout ceiling (§11).
 
     Awaits a fresh snapshot from every active instance (§6 blocking-fresh, via
     :func:`_freshen_fleet`) before answering, so the ``instances`` map carries a mirror
     the agent has just refreshed — each entry ``{snapshot_at, fresh, reason, session_id}``
     plus the mirror fields the envelope replaced. ``session_id`` is the session epoch to
-    echo back as ``expected_session``.
-
-    ``stopped_at`` lets the agent tell a deliberate stop from a broken curator (§11).
-    The stop is INDEFINITE — there is no deadline and no countdown; the field is the
-    moment it was pressed, ``null`` while running.
-
-    ``resume_pending`` follows §7's visibility rule for the threshold latch: an armed
-    over-threshold plan «выводится в статус-полосу и ждёт одного подтверждающего
-    клика» — the human sees it on the startpage status bar, and this field is the
-    agent's window into the same fact. While the latch is armed the curator
-    deliberately defers its countable work; without the flag an agent sees no
-    relocations happening and concludes the curator is broken. ``pending_plan`` is the
-    SAME plan shape the startpage already sees in ``StateResponse`` (parsed by
-    :func:`src.db.state._parse_pending_plan`) — the burst the human confirms the click
-    BY — surfaced to the agent that only had the bare boolean before."""
-    db = app.state.db
+    echo back as ``expected_session``."""
     instances = await _freshen_fleet(app)
-    stopped_at = await db.read(pause_ops.read_stopped_at)
-    resume_raw = await db.read(lambda c: get_setting(c, pause_ops.RESUME_PENDING_KEY))
     return {
         "server_now": _now_ms(),
-        "stopped_at": stopped_at,
-        "resume_pending": bool(resume_raw),
-        "pending_plan": state_read._parse_pending_plan(resume_raw),
         # The one ceiling every caller-named timeout_ms is clamped to.
         "execute_js_max_timeout_ms": app.state.settings.execute_js_max_timeout_ms,
         "instances": instances,
     }
 
 
-def _project_tabs(rows: list[dict]) -> list[dict]:
-    """Adapter-side projection over the mirror rows: DROP ``fav_icon_url`` and add
-    ``dup_group``.
+def normalize_url(url: str | None) -> str | None:
+    """Return ``origin+path`` of ``url`` — scheme+host(+port)+path, no query or
+    fragment. ``None``/blank in => ``None`` out; a value with no scheme/host is returned
+    with query+fragment stripped rather than rejected."""
+    if not url:
+        return None
+    parts = urlsplit(url)
+    return urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
 
-    ``fav_icon_url`` has zero consumers on the agent side (the startpage draws a CSS
-    swatch from the host, not ``<img src=favIconUrl>``), so it is omitted here rather
-    than by changing the SQL surface — ``_TAB_COLUMNS`` / ``GET /api/state`` keep it.
+
+def _project_tabs(rows: list[dict]) -> list[dict]:
+    """Add ``dup_group`` to each mirror row.
 
     ``dup_group`` is the ``normalize_url(url)`` key (origin+path, no query/fragment),
     set ONLY when MORE THAN ONE tab in THIS output (i.e. after any filters) shares that
     key; the sole holder of a key gets ``None``. Computed in Python because ``tabs`` has
-    no ``url_norm`` column (it exists only on ``actions``). The key IS the normalized
-    address — readable and stable between calls.
+    no normalized-url column. The key IS the normalized address — readable and stable
+    between calls.
     """
     keys = [normalize_url(r["url"]) for r in rows]
     counts = Counter(k for k in keys if k is not None)
     projected: list[dict] = []
     for row, key in zip(rows, keys):
-        tab = {k: v for k, v in row.items() if k != "fav_icon_url"}
+        tab = dict(row)
         tab["dup_group"] = key if (key is not None and counts[key] > 1) else None
         projected.append(tab)
     return projected
@@ -423,7 +358,7 @@ async def list_tabs(app, *, instance: str | None = None, window_id: int | None =
     Awaits a fresh snapshot from every active instance (§6 blocking-fresh, via
     :func:`_freshen_fleet`) before returning the tabs, so the agent never acts on a
     mirror of unknown age (§11: else it re-opens a tab a human opened three minutes
-    ago — permanently, in ``main`` where there is no dedup). The ``instances`` map
+    ago). The ``instances`` map
     carries ``{snapshot_at, fresh, reason, session_id}`` per instance — the age, freshness
     and session epoch the agent must weigh before acting (``session_id`` echoes back
     as ``expected_session``).
@@ -435,11 +370,8 @@ async def list_tabs(app, *, instance: str | None = None, window_id: int | None =
     to name one window.
 
     Each tab carries ``dup_group``: the normalized address (origin+path) shared by more
-    than one tab in the POST-FILTER output, else ``null``. It is an agent-facing HINT,
-    not a prediction of what the curator collapses: dup_group groups by the NORMALIZED
-    address computed over this output, whereas the curator dedups by the FULL url string
-    and only OUTSIDE ``main`` (``main`` is a sink without dedup). ``fav_icon_url`` is NOT
-    in this response (no consumer); ``GET /api/state`` still carries it."""
+    than one tab in the POST-FILTER output, else ``null`` — a HINT computed over this
+    output. ``fav_icon_url`` is NOT in this response."""
     db = app.state.db
     instances = await _freshen_fleet(app)
     rows = await db.read(
@@ -474,148 +406,6 @@ async def list_windows(app) -> dict:
     }
 
 
-async def get_rules(app) -> dict:
-    """All rules (§8/§11). Reuses the rules access reader + the API's row mapper."""
-    rows = await app.state.db.read(rules_access.list_rules)
-    return {"rules": [rules_api._rule_to_dict(r) for r in rows]}
-
-
-async def list_actions(app, **filters) -> dict:
-    """Archive list (§10/§11). Reuses the ``/api/actions`` filter builder + reader.
-
-    ``filters`` accepts the same keys as the HTTP query string (kind, pass_id,
-    instance, url, since, limit, offset, deferred) — passed through a plain dict so
-    the reused ``_build_filters`` / ``_int_param`` see the exact same shape."""
-    params = {k: v for k, v in filters.items() if v is not None}
-    limit = actions_api._int_param(
-        params, "limit", actions_api._DEFAULT_LIMIT, minimum=1, maximum=actions_api._MAX_LIMIT
-    )
-    offset = actions_api._int_param(params, "offset", 0, minimum=0, maximum=None)
-    clause, args = actions_api._build_filters(params)
-    total, items = await app.state.db.read(
-        lambda c: actions_api._list_actions(c, clause, args, limit, offset)
-    )
-    return {"items": items, "total": total}
-
-
-# --- rules writes (SAME confirm_impact gate as HTTP, §11) --------------------
-def _req(app):
-    """A minimal request-like stand-in so the reused ``src.api.rules`` helpers
-    (they only touch ``request.app``) run unchanged from the MCP path."""
-    return SimpleNamespace(app=app)
-
-
-async def upsert_rule(app, *, rule: dict, confirm_impact: bool = False) -> dict:
-    """Create (no ``id``) or update (``id`` present) a rule with the SAME momentous-
-    change confirmation as HTTP (§8/§11): return the preview and require a second
-    call carrying ``confirm_impact=True`` when the modeled next pass is momentous."""
-    await _ensure_not_paused(app)
-    req = _req(app)
-    fields = rules_api._extract_rule_fields(rule)
-    rule_id = rule.get("id")
-    op = "update" if rule_id is not None else "create"
-    try:
-        rules_api._validate_pattern_or_422(fields["pattern"])
-        await rules_api._validate_instance_or_422(req, fields["instance_id"])
-    except HTTPException as exc:
-        raise ToolError("invalid_rule", str(exc.detail))
-
-    current = await rules_api._current_rules(req)
-    if op == "update" and not any(r["id"] == rule_id for r in current):
-        raise ToolError("not_found", f"rule {rule_id} not found")
-
-    candidate = rules_api._build_candidate(current, op, fields, rule_id)
-    res = await rules_api._run_preview(req, candidate)
-    if rules_api._requires_confirm(current, candidate, res) and not confirm_impact:
-        # The same gate as HTTP's 409: hand back the preview and require the echo.
-        return {
-            "ok": False,
-            "requires_confirm": True,
-            "preview": res.to_dict(),
-            "not_counted": rules_api._not_counted(res),
-            "error": "confirm_impact required",
-        }
-
-    db = app.state.db
-    if op == "create":
-        now = _now_ms()
-        new_id = await db.write(
-            lambda c: rules_access.insert_rule(
-                c, pattern=fields["pattern"], instance_id=fields["instance_id"],
-                singleton=fields["singleton"], canonical_url=fields["canonical_url"],
-                note=fields["note"], created_at=now,
-            )
-        )
-        return {"ok": True, "id": new_id, "preview": res.to_dict()}
-
-    await db.write(
-        lambda c: rules_access.update_rule(
-            c, rule_id, pattern=fields["pattern"], instance_id=fields["instance_id"],
-            singleton=fields["singleton"], canonical_url=fields["canonical_url"],
-            note=fields["note"],
-        )
-    )
-    return {"ok": True, "id": rule_id, "preview": res.to_dict()}
-
-
-async def delete_rule(app, *, rule_id: int, confirm_impact: bool = False) -> dict:
-    """Delete a rule. ALWAYS gated (§8): draining a rule's tabs to main, or disabling
-    curation by removing the last rule, are both large and silent — so a delete needs
-    ``confirm_impact=True`` after seeing the preview."""
-    await _ensure_not_paused(app)
-    req = _req(app)
-    current = await rules_api._current_rules(req)
-    if not any(r["id"] == rule_id for r in current):
-        raise ToolError("not_found", f"rule {rule_id} not found")
-    candidate = rules_api._build_candidate(current, "delete", {}, rule_id)
-    res = await rules_api._run_preview(req, candidate)
-    if not confirm_impact:
-        return {
-            "ok": False,
-            "requires_confirm": True,
-            "preview": res.to_dict(),
-            "not_counted": rules_api._not_counted(res),
-            "error": "confirm_impact required",
-        }
-    await app.state.db.write(lambda c: rules_access.delete_rule(c, rule_id))
-    return {"ok": True, "id": rule_id, "preview": res.to_dict()}
-
-
-async def reset_singleton(app, *, rule_id: int) -> dict:
-    """Apply a rule's ``canonical_url`` to its surviving tab (§8/§10).
-
-    The MCP twin of ``POST /api/rules/:id/reset``: it runs the SAME
-    :func:`src.api.rules.perform_reset` core, so it has the same semantics and the same
-    side effects (a ``navigate_tab`` command and an ``actions(kind='reset')`` row) —
-    only ``initiator`` differs, which is precisely what the archive records. A rule
-    holding no tab is not an error, just ``reset: false, reason: "no_tabs"``."""
-    await _ensure_not_paused(app)
-    try:
-        return await rules_api.perform_reset(app, rule_id, initiator="mcp")
-    except HTTPException as exc:
-        raise ToolError(*_tool_error_from_http(exc))
-
-
-def _tool_error_from_http(exc: HTTPException) -> tuple[str, str]:
-    """Map a reused endpoint's ``HTTPException`` onto a ToolError (code, message).
-
-    The agent gets the SHORT machine code the HTTP client would read off the body
-    (``not_found``, the §6 command code, …), never a bare status number."""
-    detail = exc.detail
-    if isinstance(detail, dict):
-        return (
-            str(detail.get("error") or f"http_{exc.status_code}"),
-            str(detail.get("message") or detail.get("error") or exc.status_code),
-        )
-    if exc.status_code == 404:
-        return ("not_found", str(detail))
-    if exc.status_code == 409:
-        return ("conflict", str(detail))
-    if exc.status_code == 422:
-        return ("invalid_request", str(detail))
-    return (f"http_{exc.status_code}", str(detail))
-
-
 # --- commands (initiator='mcp' + auth_ctx, §12) ------------------------------
 async def _command(app, instance, command, params, *, auth_ctx, expected_session=None,
                    cmd_timeout_ms=None):
@@ -640,31 +430,7 @@ async def _command(app, instance, command, params, *, auth_ctx, expected_session
             expected_session=expected_session,
         )
     except CommandError as exc:
-        if exc.code == protocol.ERR_NO_SUCH_TAB and await _reaped(app, instance, params.get("tabId")):
-            # Service-side only, like `extension_too_old`: the extension cannot know who
-            # closed the tab, so this is no §6 wire constant.
-            raise ToolError(
-                "tab_reaped",
-                f"tab {params['tabId']} was closed by the curator pass: its lease no longer "
-                "covered the tab's address (expired, or the tab left the leased url)",
-            )
         raise ToolError(exc.code, exc.message)
-
-
-async def _reaped(app, instance: str, tab_id) -> bool:
-    """Whether the curator pass closed this tab ``open_tab`` leased — the one
-    ``no_such_tab`` the agent could have prevented, told apart from "never existed" and
-    "a human closed it". ``since`` keeps a close of an older tab with a reused id out."""
-    held = await app.state.db.read(lambda c: get_tab_lease(c, instance, tab_id))
-    if held is None:
-        return False
-    row = await app.state.db.read(lambda c: c.execute(
-        "SELECT 1 FROM actions WHERE initiator = 'curator' AND instance_from = ? "
-        "AND tab_id = ? AND kind IN ('relocate_close', 'dedupe_close', 'singleton_close') "
-        "AND status IN ('done', 'pending') AND ts >= ? LIMIT 1",
-        (instance, tab_id, held["since"]),
-    ).fetchone())
-    return row is not None
 
 
 # --- bulk plumbing -----------------------------------------------------------
@@ -674,8 +440,7 @@ def _require_exactly_one_target(tab_id, tab_ids) -> None:
     EXACTLY ONE of the two must be given: both or neither -> ``invalid_args``. An empty
     ``tab_ids`` is ``invalid_args`` (a list form with nothing to do), and a DUPLICATE id
     inside ``tab_ids`` is ``invalid_args`` too — a duplicate would make the extension's
-    per-item loop act on one tab twice (and duplicate the per-item ``actions`` row for
-    relocate), so it is refused BEFORE any frame leaves."""
+    per-item loop act on one tab twice, so it is refused BEFORE any frame leaves."""
     if (tab_id is None) == (tab_ids is None):
         raise ToolError(
             "invalid_args", "exactly one of tab_id / tab_ids is required (not both, not neither)"
@@ -714,14 +479,12 @@ def _reconcile_bulk_results(raw_results, items: list) -> list:
 
 async def open_tab(app, *, instance: str, url: str, pinned: bool = False,
                    active: bool = False, window_id: int | None = None,
-                   lease_ttl_s: int | None = None,
                    auth_ctx: str | None = None,
                    expected_session: str | None = None) -> dict:
     """Open a tab in an instance (§6), optionally in a NAMED window.
 
-    ``window_id`` is optional: absent, this is exactly today's behaviour — the extension
-    auto-selects the §9 window (the curator's own pass never names one). Given, the
-    extension is asked to open in THAT window and validates it with §9's mergeable
+    ``window_id`` is optional: absent, the extension auto-selects the §9 window. Given,
+    the extension is asked to open in THAT window and validates it with §9's mergeable
     predicate (``no_window`` for a popup/devtools/app/fullscreen or a vanished window).
 
     The SERVER-SIDE cross-check is required, not belt-and-suspenders: an OLD extension
@@ -731,40 +494,7 @@ async def open_tab(app, *, instance: str, url: str, pinned: bool = False,
     guaranteed state — so we compare the ``windowId`` the extension actually reports to
     the one we asked for and turn a mismatch into a loud ``no_window``. The extension
     cannot do this itself: to it the request never said "here", it was an unknown key.
-
-    ``lease_ttl_s`` writes an ``exemptions`` row for this url on a successful open — the
-    "owned by the agent" lease. Without it, a tab the agent opens for a task is fair game
-    for the very next pass, which may relocate or collapse it mid-task.
-
-    THE SPLIT INSIDE THAT LEASE, which is not the same for both halves:
-
-    * its ARGUMENTS (``url``, ``ttl_s``) are validated FIRST, before the tab is opened, and
-      a bad one is a hard ``invalid_args`` with no frame sent. Judging an argument never
-      required a tab to exist, and ``lease_ttl_s=0`` answering ``ok: true`` with
-      ``lease: {ok: false}`` — while ``set_exemption`` refuses the very same value — would
-      make the contract depend on which door the agent knocked at;
-    * the WRITE afterwards is best-effort and reported as ``lease: {ok:false, ...}`` without
-      failing the call. Here soft degradation is the honest answer: the tab IS open, and
-      saying otherwise would invite the agent to open a second one.
-
-    THE LEASE PROTECTS AN ADDRESS, NOT A TAB, and a REDIRECT therefore drops it. The row is
-    written for the url that was ASKED for, while the pass compares it against the tab's
-    LIVE url (``normalize_url(exemption.url) == normalize_url(tab.url)``), so an
-    ``open_tab("https://shop/checkout", lease_ttl_s=900)`` that lands on
-    ``/checkout/step-1`` leaves a row that can never match — while the answer says
-    ``lease: {ok: true}``, which is true about the WRITE and not about the protection. The
-    cure is the agent's, not the server's: read the live url (``list_tabs``) and re-arm with
-    ``set_exemption`` on it. Re-reading the url here instead would only narrow the window —
-    a redirect can land after the write too — trading a knowable limitation for a racy one.
     """
-    await _ensure_not_paused(app)
-    # Validated up front, its result reused below: re-deriving it after the open would run
-    # the ceiling and the url rule twice and let the two answers drift.
-    lease_plan = (
-        await _plan_open_lease(app, instance, url, lease_ttl_s)
-        if lease_ttl_s is not None
-        else None
-    )
     params: dict = {"url": url, "pinned": bool(pinned), "active": bool(active)}
     if window_id is not None:
         params["windowId"] = window_id
@@ -780,14 +510,7 @@ async def open_tab(app, *, instance: str, url: str, pinned: bool = False,
                 f"open_tab landed in window {actual!r}, not the requested {window_id!r} "
                 "(the window vanished, or this extension predates window addressing)",
             )
-    out = {"ok": True, "result": result}
-    if lease_plan is not None:
-        # `*lease_plan` carries an instance id that has PASSED `_validate_instance` — the
-        # value is the same string the caller sent (that function checks, it does not
-        # normalise), so what the tuple adds is the check having happened, not a transform.
-        # Remembered per TAB too: navigate_tab carries it, and a reap reads tab_reaped.
-        out["lease"] = await _write_open_lease(app, *lease_plan, tab_id=result.get("tabId"))
-    return out
+    return {"ok": True, "result": result}
 
 
 async def close_tab(app, *, instance: str, tab_id: int | None = None,
@@ -806,7 +529,6 @@ async def close_tab(app, *, instance: str, tab_id: int | None = None,
     frame at the very end, so a connection-class failure says nothing about which items
     were closed. Do NOT blindly retry the whole list; the truth comes from the next
     ``list_tabs`` (blocking-fresh)."""
-    await _ensure_not_paused(app)
     _require_exactly_one_target(tab_id, tab_ids)
     if tab_ids is None:
         result = await _command(
@@ -825,7 +547,6 @@ async def close_tab(app, *, instance: str, tab_id: int | None = None,
 async def focus_tab(app, *, instance: str, tab_id: int,
                     auth_ctx: str | None = None,
                     expected_session: str | None = None) -> dict:
-    await _ensure_not_paused(app)
     result = await _command(
         app, instance, protocol.CMD_FOCUS_TAB, {"tabId": tab_id}, auth_ctx=auth_ctx,
         expected_session=expected_session,
@@ -840,11 +561,9 @@ async def move_tab(app, *, instance: str, tab_id: int | None = None,
     """Move one tab to a window/position INSIDE one browser (§6/§9), or — with
     ``window_id=None`` — EXTRACT it into a brand-new background window.
 
-    The gap this fills: relocation BETWEEN instances is the §7 open+close pair, which
-    only works because the browsers are separate processes. Between the windows of one
-    browser the fleet had no verb at all — the agent could open, close, focus and
-    navigate a tab, and fold every window into one, but not put a single tab where it
-    belongs.
+    Relocation BETWEEN instances is the open+close pair of :func:`relocate_tab`, which
+    only works because the browsers are separate processes; this verb puts a single tab
+    where it belongs between the windows of one browser.
 
     ``index`` is optional and omitted from the frame when absent, so the extension's
     own default (-1 = append to the end) is the ONE definition of "no position given".
@@ -862,13 +581,7 @@ async def move_tab(app, *, instance: str, tab_id: int | None = None,
     OLD extension refuses ``null`` loudly at its ``Number.isInteger(windowId)`` guard with
     ``precondition_failed`` (it never learned that null means "new window"), so the
     migration is safe — a loud refusal, never a silent misplacement.
-
-    No ``actions`` row: this follows its siblings ``open_tab`` / ``close_tab`` /
-    ``focus_tab``, which journal nothing from the MCP door either. (``merge_windows``
-    does, because §9 requires the manual merge to be recorded and it shares that
-    writer with the HTTP button.)
     """
-    await _ensure_not_paused(app)
     _require_exactly_one_target(tab_id, tab_ids)
     if tab_ids is None:
         params: dict = {"tabId": tab_id, "windowId": window_id}
@@ -898,26 +611,20 @@ async def move_tab(app, *, instance: str, tab_id: int | None = None,
 async def merge_windows(app, *, instance: str, params: dict | None = None,
                         auth_ctx: str | None = None,
                         expected_session: str | None = None) -> dict:
-    """Fold an instance's windows into one (§9). Delegates to the SHARED core in
-    :mod:`src.api.instances` — the same one ``POST /api/instances/:id/merge_windows``
-    runs — so the startpage button and the agent cannot drift apart.
+    """Fold an instance's windows into one (§9); answers ``{ok, result, merged}``.
 
-    NO ``force``: the HTTP twin honours ``{"force": true}`` because §9 calls it the
-    human's button and §7's exception is for the human's buttons. An agent is not a
-    human at the keyboard, and a paused system exists precisely to stop the MCP caller
-    (§7/§12) — so this verb is gated unconditionally, ``forced`` is never passed (it
-    defaults to False and only affects the archive marker anyway), and a ``force`` key
-    smuggled inside ``params`` reaches the extension as a junk param, never the gate:
-    :func:`_ensure_not_paused` has already refused by then."""
-    await _ensure_not_paused(app)
-    try:
-        result = await instances_api.merge_windows(
-            app, instance, params, initiator="mcp", auth_ctx=auth_ctx,
-            expected_session=expected_session,
-        )
-    except CommandError as exc:
-        raise ToolError(exc.code, exc.message)
-    return {"ok": True, "result": result, "merged": result["merged"]}
+    Empty ``params`` is the manual "merge all": every other normal window folds into the
+    focused one. The §9 guards — only normal, non-fullscreen windows, nothing on screen or
+    audible — are enforced by the EXTENSION at the edge, where the live window/tab state
+    is. The extension answers ``{merged: <count of tabs moved>}``; a missing/garbled value
+    becomes 0 so ``merged`` is always an int."""
+    raw = await _command(
+        app, instance, protocol.CMD_MERGE_WINDOWS, params or {}, auth_ctx=auth_ctx,
+        expected_session=expected_session,
+    )
+    count = raw.get("merged")
+    merged = count if isinstance(count, int) and not isinstance(count, bool) else 0
+    return {"ok": True, "result": {"merged": merged}, "merged": merged}
 
 
 def _flatten_injection_results(raw_results, max_bytes: int | None) -> dict:
@@ -971,7 +678,7 @@ async def execute_js(app, *, instance: str, tab_id: int, code: str,
     """Run JS in a tab as an MCP verb. ``send_command`` writes the js_audit row
     BEFORE the send (§12): a rejected call is still audited (with
     ``initiator='mcp'`` + the MCP ``auth_ctx``), and the extension's own execute_js
-    checkbox gates it at the edge. Refused while paused.
+    checkbox gates it at the edge.
 
     ``await_promise`` (default False) makes the code the body of an async function in the
     page, so top-level ``await`` and ``return`` both work and the promise is awaited before
@@ -991,7 +698,6 @@ async def execute_js(app, *, instance: str, tab_id: int, code: str,
     stops a megabyte-sized DOM dump from crossing the socket and living in this process's
     memory first; only what reaches the agent is trimmed. So a snippet that can narrow what
     it returns should still do so."""
-    await _ensure_not_paused(app)
     budget = _clamp_timeout_ms(app, timeout_ms)
     # VALIDATE BEFORE THE ROUND TRIP. `max_bytes` is only enforced after the response comes
     # back, so a bad value would cost a full command — and for THIS verb also a durable
@@ -1034,7 +740,7 @@ async def execute_js_debugger(app, *, instance: str, tab_id: int, code: str,
 
     Audited identically to ``execute_js``: ``send_command`` writes the js_audit row BEFORE the
     send (``initiator='mcp'`` + the MCP ``auth_ctx``), and the extension's JS & Debugger checkbox
-    gates it at the edge. Refused while paused.
+    gates it at the edge.
 
     There is NO ``world`` choice — Runtime.evaluate runs in the page's default (MAIN) execution
     context only — and the evaluation ALWAYS awaits a resulting promise. It runs with REPL semantics
@@ -1044,7 +750,6 @@ async def execute_js_debugger(app, *, instance: str, tab_id: int, code: str,
     it cannot leave the debugger attached), clamped to EXECUTE_JS_MAX_TIMEOUT_MS and defaulting to the
     global CMD_TIMEOUT_MS when omitted; the socket then waits a little longer, so the real error rather
     than a premature timeout reaches the caller. The FLAT ``value`` is capped at ``max_bytes``."""
-    await _ensure_not_paused(app)
     budget = _clamp_timeout_ms(app, timeout_ms)
     # VALIDATE BEFORE THE ROUND TRIP, exactly like execute_js: a bad max_bytes would otherwise cost
     # a full command AND a durable js_audit row recording code that was never going to be delivered.
@@ -1096,8 +801,8 @@ async def get_text(app, *, instance: str, tab_id: int, selector: str | None = No
     arrives at ``execute_js`` and §12's argument is that truncated code cannot be
     reconstructed after the fact. This verb injects a FIXED function that is committed into
     the extension and known at build time — there is nothing to reconstruct. Every other
-    gate still applies: the stop gate here, the revoke check and ``stale_session`` in
-    ``send_command``, and the extension's http/https edge guard on the target tab.
+    gate still applies: the revoke check and ``stale_session`` in ``send_command``, and the
+    extension's http/https edge guard on the target tab.
 
     A ``selector`` that matches nothing is ``precondition_failed``, never an empty string:
     "your selector is wrong" and "the page is blank" are different facts, and conflating
@@ -1107,7 +812,6 @@ async def get_text(app, *, instance: str, tab_id: int, selector: str | None = No
     so a 10 MB innerText never crosses the socket and ``total_bytes`` is the TRUE size —
     and is then re-applied here by the shared cap, which is what enforces it for an older
     extension that ignores the parameter."""
-    await _ensure_not_paused(app)
     # Before the round trip: an extension reading `maxBytes <= 0` as "no limit" would ship
     # the whole innerText across the socket, and only then would the cap refuse it here.
     limit = _validate_max_bytes(max_bytes)
@@ -1156,11 +860,9 @@ async def screenshot(app, *, instance: str, tab_id: int, selector: str | None = 
     (default ~1.5 MB): a frame past the cap is ``precondition_failed`` naming the real size, so
     the caller crops with a selector or raises the cap — the image is never silently truncated.
 
-    Gated by the stop switch here (:func:`_ensure_not_paused`), like every verb that reaches the
-    browser. Answers ``{ok, image, width, height, format}`` — ``image`` is a
+    Answers ``{ok, image, width, height, format}`` — ``image`` is a
     ``data:image/<fmt>;base64,…`` URL.
     """
-    await _ensure_not_paused(app)
     fmt = _validate_screenshot_format(format)
     q = _validate_screenshot_quality(quality)
     # quality is a LOSSY-codec knob (jpeg/webp only); PNG is lossless and ignores it. DROP a quality
@@ -1207,13 +909,10 @@ async def set_input(app, *, instance: str, tab_id: int, selector: str, value: st
     ``querySelector``, the other to a value assignment — never source spliced into a page
     eval, so this verb is NOT behind the execute_js checkbox and writes NO ``js_audit`` row.
 
-    It is nonetheless a WRITE — the value lands in the field AS IF the user typed it — so it
-    is gated by the stop switch here (:func:`_ensure_not_paused`), like EVERY verb that reaches
-    the browser — the reading fixed ones included: ``get_text`` / ``wait_for`` inject into the
-    page too and are stop-gated the same way. What sets ``set_input`` apart from those is not
-    the stop gate (all three sit behind it) but that it is a MUTATION — a write into the page —
-    whereas they only read. Every other gate still applies: revoke, ``stale_session``, and the
-    extension's http/https edge guard.
+    It is nonetheless a WRITE — the value lands in the field AS IF the user typed it — which
+    is what sets it apart from the reading fixed verbs (``get_text`` / ``wait_for``). Every
+    other gate still applies: revoke, ``stale_session``, and the extension's http/https edge
+    guard.
 
     The extension writes through the element's NATIVE prototype value setter and dispatches a
     bubbling ``input`` (plus ``change``), which is what makes a controlled React/Vue input
@@ -1230,7 +929,6 @@ async def set_input(app, *, instance: str, tab_id: int, selector: str, value: st
     keep their model separate from the DOM and may discard a contenteditable write. A ``selector``
     that matches nothing, that does not parse, that matches a non-editable element, or that matches
     an unsupported ``<input>`` subtype is ``precondition_failed``."""
-    await _ensure_not_paused(app)
     params: dict = {"tabId": tab_id, "selector": selector, "value": value}
     result = await _command(app, instance, protocol.CMD_SET_INPUT, params, auth_ctx=auth_ctx,
                             expected_session=expected_session)
@@ -1245,11 +943,9 @@ async def click(app, *, instance: str, tab_id: int, selector: str,
     source spliced into a page eval, so this verb is NOT behind the execute_js checkbox and writes
     NO ``js_audit`` row.
 
-    It is nonetheless a MUTATION — the click lands AS IF the user pressed the element — so it is
-    gated by the stop switch here (:func:`_ensure_not_paused`), like EVERY verb that reaches the
-    browser; what sets ``click`` apart from the reading fixed verbs (``get_text`` / ``wait_for``) is
-    not the stop gate (all sit behind it) but that it is a WRITE. Every other gate still applies:
-    revoke, ``stale_session``, and the extension's http/https edge guard.
+    It is nonetheless a MUTATION — the click lands AS IF the user pressed the element — which is
+    what sets it apart from the reading fixed verbs (``get_text`` / ``wait_for``). Every other
+    gate still applies: revoke, ``stale_session``, and the extension's http/https edge guard.
 
     It exists to press buttons on CSP-locked pages (e.g. accounts.spotify.com forbids ``eval``):
     because the click is a ``chrome.scripting`` injection it bypasses the page's ``script-src``,
@@ -1262,7 +958,6 @@ async def click(app, *, instance: str, tab_id: int, selector: str,
     not parse or matches nothing is ``precondition_failed``, and a DISABLED element is
     ``precondition_failed`` too (a disabled control swallows the click as a silent no-op, so
     reporting success would be a lie)."""
-    await _ensure_not_paused(app)
     params: dict = {"tabId": tab_id, "selector": selector}
     await _command(app, instance, protocol.CMD_CLICK, params, auth_ctx=auth_ctx,
                    expected_session=expected_session)
@@ -1297,7 +992,6 @@ async def wait_for(app, *, instance: str, tab_id: int, url_matches: str | None =
     (:func:`_wait_budget_ms`). Give both the same number and every wait dies on the wire
     first, reporting the service's ``timeout`` — "unknown" — instead of the page's actual
     answer, which is strictly worse than not having the verb."""
-    await _ensure_not_paused(app)
     given = [
         name for name, value in (
             ("url_matches", url_matches),
@@ -1350,8 +1044,8 @@ async def scroll_until(app, *, instance: str, tab_id: int, count_selector: str,
     A FIXED injected function (``scrollAndCountInWorld``), so — like :func:`get_text` and
     :func:`wait_for` — NO execute_js checkbox and no ``js_audit`` row: the parameters are
     selectors and a direction (DATA fed to ``querySelector`` / ``scrollTop``), never source
-    spliced into a page eval. Every other gate applies: the stop gate here, the revoke check
-    and ``stale_session`` in ``send_command``, and the extension's http/https edge guard.
+    spliced into a page eval. Every other gate applies: the revoke check and
+    ``stale_session`` in ``send_command``, and the extension's http/https edge guard.
 
     The scheduler is the extension's SERVICE WORKER: each step is a fresh
     ``chrome.scripting`` inject with ``interval_ms`` between steps, so the pacing survives a
@@ -1373,7 +1067,6 @@ async def scroll_until(app, *, instance: str, tab_id: int, count_selector: str,
 
     ``timeout_ms`` defaults to ``EXECUTE_JS_MAX_TIMEOUT_MS`` and is clamped to it, exactly as
     ``wait_for`` — a scroll with no stated length wants the longest the operator permits."""
-    await _ensure_not_paused(app)
     if direction not in ("down", "up"):
         raise ToolError("invalid_args", "direction must be 'down' or 'up'")
     # An omitted timeout means "the ceiling", not CMD_TIMEOUT_MS (same rule as wait_for).
@@ -1425,10 +1118,10 @@ async def start_js(app, *, instance: str, tab_id: int, code: str,
 
     ARBITRARY code, so — EXACTLY like :func:`execute_js` — ``send_command`` writes the
     ``js_audit`` row BEFORE the send (§12), and the extension's own execute_js checkbox
-    gates it at the edge. Refused while paused.
+    gates it at the edge.
 
-    THE GATE STOPS NEW STARTS, NOT A RUNNING JOB: the extension-edge checkbox and pause (§12)
-    refuse the NEXT start_js/execute_js, but neither can reach INTO a page to abort a job
+    THE GATE STOPS NEW STARTS, NOT A RUNNING JOB: the extension-edge checkbox (§12)
+    refuses the NEXT start_js/execute_js, but it cannot reach INTO a page to abort a job
     that already fired — its code runs to completion in the page regardless. This widens the
     §12 surface MORE than execute_js, whose code at least finishes within its one blocking call.
 
@@ -1454,7 +1147,6 @@ async def start_js(app, *, instance: str, tab_id: int, code: str,
     the id even if the inject is slow to answer. ``world`` (MAIN default) picks the world the
     code — and thus the job global — lives in; ``poll_job`` also reads MAIN by default, so a
     job started in ISOLATED must be polled with the SAME ``world`` handed to ``poll_job``."""
-    await _ensure_not_paused(app)
     job_id = f"job-{uuid4()}"
     params: dict = {"tabId": tab_id, "code": code, "jobId": job_id}
     if world is not None:
@@ -1478,7 +1170,7 @@ async def poll_job(app, *, instance: str, tab_id: int, job_id: str,
 
     A FIXED read (``readJobInWorld`` takes only the job id as DATA), so — like
     :func:`get_text` — NO execute_js checkbox and no ``js_audit`` row; the http/https edge
-    guard still applies. Refused while paused (it injects into the page).
+    guard still applies.
 
     ``state`` is ``"running"`` | ``"done"`` | ``"error"`` | ``"unknown"``. ``"unknown"`` is a
     DISTINCT, honest signal from ``"running"``: it means the page-resident state is GONE —
@@ -1497,7 +1189,6 @@ async def poll_job(app, *, instance: str, tab_id: int, job_id: str,
     dropped until the tab navigates/reloads (the same page-resident lifetime that kills the
     state with the tab). A long-lived tab accumulating many jobs is worth re-opening or
     navigating to reclaim the globals."""
-    await _ensure_not_paused(app)
     limit = _validate_max_bytes(max_bytes)
     params: dict = {"tabId": tab_id, "jobId": job_id}
     if world is not None:
@@ -1538,16 +1229,13 @@ async def set_focus_emulation(app, *, instance: str, tab_id: int, enabled: bool,
     as an ordinary read and is NOT in ``_AUDITED_COMMANDS``. The absence of a row here is a property
     of THIS verb, not of the debugger path.
 
-    The enable is refused while paused (it drives the browser). ``enabled=false`` is teardown: NOT
-    refused while paused and NOT behind the checkbox, like the ``set_viewport`` reset, so a stop
-    can always drop the hold. ``debugger_attach`` comes back when the
+    ``enabled=false`` is teardown: NOT behind the checkbox, like the ``set_viewport`` reset, so
+    the hold can always be dropped. ``debugger_attach`` comes back when the
     debugger cannot attach — DevTools is open on the tab, or a foreign client already holds it
     (a tab takes one debugger client). The extension's own debugger features SHARE that one
     session: focus emulation joins a tab already under a capture, viewport or trace, and
     ``enabled=false`` releases only focus emulation — the session detaches when its last user
     leaves."""
-    if enabled:
-        await _ensure_not_paused(app)
     result = await _command(
         app, instance, protocol.CMD_SET_FOCUS_EMULATION, {"tabId": tab_id, "enabled": enabled},
         auth_ctx=auth_ctx, expected_session=expected_session,
@@ -1573,11 +1261,10 @@ async def start_ws_capture(app, *, instance: str, tab_id: int,
 
     SHARES the tab's debugger session with focus emulation, viewport and trace; a second start on a
     capturing tab is ``precondition_failed`` («already running»), and ``debugger_attach`` means a
-    foreign client (DevTools) holds the tab. Refused while paused (it drives the browser). ``no_such_tab`` / ``precondition_failed`` guard a
+    foreign client (DevTools) holds the tab. ``no_such_tab`` / ``precondition_failed`` guard a
     vanished or non-http tab. ANTI-BOT COST: ``Network.enable`` is detectable and the browser shows
     its «идёт отладка» bar for the WHOLE capture window — the exposure lasts as long as the read
     channel stays open, not just an instant."""
-    await _ensure_not_paused(app)
     # No caller code — but the audit branch (§12) requires a `code`, so pass a synthetic marker.
     # It is what fixes who/when/where the read channel was opened; the extension ignores it.
     params: dict = {"tabId": tab_id, "code": "[ws_capture:start]"}
@@ -1596,13 +1283,8 @@ async def read_ws_frames(app, *, instance: str, tab_id: int, max_bytes: int | No
     personal data from the conversation (phones, sums, addresses) straight into the agent's context
     AND the session transcript, which outlives the task (§12 privacy).
 
-    NOT gated by the pause stop — UNLIKE ``start_ws_capture`` (which drives the browser: attach +
-    ``Network.enable``), this read never reaches the browser. It is a PASSIVE drain of the
-    in-memory SW buffer, in the same class as ``list_exemptions`` (a read that never leaves the
-    process), and it is deliberately allowed WHILE PAUSED: the ring keeps evicting its oldest
-    frames, so refusing the read under a stop would lose an ALREADY-captured conversation for good
-    while the capture is still open. Reading it out (and then ``stop_ws_capture``, which is also
-    ungated) is how the human ends the exposure without dropping what was already seen.
+    UNLIKE ``start_ws_capture`` (which drives the browser: attach + ``Network.enable``), this read
+    never reaches the page: it is a PASSIVE drain of the in-memory SW buffer.
 
     DRAINING: the returned frames are REMOVED from the buffer, so a repeat read yields only NEW
     frames (a stream, not a re-read). The drain is capped at ``max_bytes`` (default 40 kB) of summed
@@ -1616,9 +1298,6 @@ async def read_ws_frames(app, *, instance: str, tab_id: int, max_bytes: int | No
     size, binary}`` for anything else — binary/control frames keep only a size marker, never the
     payload. A tab with no active capture is ``precondition_failed`` («no active ws capture on this
     tab») — a distinct fact from an empty buffer."""
-    # NOT paused-gated (see docstring): a passive drain of the in-memory buffer must stay available
-    # under a stop so an already-captured conversation is not lost to ring eviction. Only the
-    # browser-driving verbs (start_ws_capture) sit behind `_ensure_not_paused`.
     # Validate before the round trip (an extension reading maxBytes<=0 as "no cap" would ship the
     # whole buffer across the socket first, only to have the cap refuse it here).
     limit = _validate_max_bytes(max_bytes)
@@ -1641,9 +1320,9 @@ async def stop_ws_capture(app, *, instance: str, tab_id: int,
 
     Pure IDEMPOTENT teardown: it disables the Network domain, drops the tab's buffers (WS frames and
     HTTP requests) and releases the capture's hold on the debugger session, which detaches unless
-    focus emulation, a viewport or a trace still holds it. A tab with no active capture is an idempotent ``{ok: true}``. NOT refused while
-    paused and NOT behind the checkbox — teardown must always be able to run, including after the
-    checkbox was turned off mid-capture, so the «идёт отладка» bar and the anti-bot exposure can
+    focus emulation, a viewport or a trace still holds it. A tab with no active capture is an
+    idempotent ``{ok: true}``. NOT behind the checkbox — teardown must always be able to run,
+    including after the checkbox was turned off mid-capture, so the «идёт отладка» bar and the anti-bot exposure can
     always be ended.
 
     ⚠️ The buffer lives in the extension's MV3 service worker: if that worker dies the capture (and
@@ -1662,8 +1341,8 @@ async def list_network_requests(app, *, instance: str, tab_id: int,
 
     The HTTP half of :func:`start_ws_capture`: the same ``Network.*`` delivery records every request
     the tab makes after the start. A NON-draining read of the in-memory buffer (the same rows come
-    back on the next call), so — like :func:`read_ws_frames` — no second ``js_audit`` row and NOT
-    refused while paused: it never reaches the page.
+    back on the next call), so — like :func:`read_ws_frames` — no second ``js_audit`` row: it
+    never reaches the page.
 
     Each row is ``{id, method, url, type, status, mime, size, failed, ts}`` — no headers, a long url
     cut. ``url_contains`` keeps rows whose url contains it (case-insensitive). The NEWEST matching
@@ -1692,14 +1371,12 @@ async def get_network_request(app, *, instance: str, tab_id: int, request_id: st
 
     ``request`` is ``{id, method, url, redirects, type, status, mime, size, failed, ts,
     request_headers, post_data, response_headers}``; ``redirects`` lists the urls before the final
-    one. The body is fetched with ``Network.getResponseBody`` on the live debugger session, so this
-    reaches the browser and is refused while paused; no ``js_audit`` row (the capture was audited
-    at :func:`start_ws_capture`).
+    one. The body is fetched with ``Network.getResponseBody`` on the live debugger session; no
+    ``js_audit`` row (the capture was audited at :func:`start_ws_capture`).
 
     ``body`` is the text cut at ``max_bytes`` (default 40 kB; then ``truncated`` + ``total_bytes``),
     ``{binary, size}`` for a binary body, or ``None`` with the browser's ``reason`` when it no longer
     has the body. No capture, or an id the capture does not hold, is ``precondition_failed``."""
-    await _ensure_not_paused(app)
     limit = _validate_max_bytes(max_bytes)
     params: dict = {"tabId": tab_id, "requestId": request_id, "maxBytes": limit}
     result = await _command(app, instance, protocol.CMD_GET_NETWORK_REQUEST, params,
@@ -1742,15 +1419,14 @@ async def set_viewport(app, *, instance: str, tab_id: int, width: int | None = N
     debugger session, held until cleared — answers ``{ok, width, height, device_scale_factor,
     mobile}``; an omitted dimension or scale factor is 0, CDP's "keep the real one". A repeat call
     re-sends the override. Gated like ``set_focus_emulation``: the JS & Debugger checkbox at the
-    extension edge, refused while paused, no ``js_audit`` row (it sends no code and reads nothing).
+    extension edge, no ``js_audit`` row (it sends no code and reads nothing).
 
     With neither: clear the override and release the session — ``{ok, cleared}``. That is teardown:
-    idempotent, NOT refused while paused and NOT behind the checkbox, like ``stop_ws_capture``."""
+    idempotent and NOT behind the checkbox, like ``stop_ws_capture``."""
     if width is None and height is None:
         await _command(app, instance, protocol.CMD_SET_VIEWPORT, {"tabId": tab_id},
                        auth_ctx=auth_ctx, expected_session=expected_session)
         return {"ok": True, "cleared": True}
-    await _ensure_not_paused(app)
     params: dict = {"tabId": tab_id, "mobile": bool(mobile)}
     if width is not None:
         params["width"] = width
@@ -1778,10 +1454,8 @@ async def start_trace(app, *, instance: str, tab_id: int, auth_ctx: str | None =
     records, on the tab's shared debugger session. DATA-BEARING — the trace carries the page's
     URLs, script names and screenshots — so it is gated EXACTLY like :func:`start_ws_capture`: the
     JS & Debugger checkbox at the extension edge and a ``js_audit`` row before the send, whose
-    synthetic ``code`` marker ``[trace:start]`` fixes WHO started it, WHEN and on WHICH tab. Refused
-    while paused. A second start on a tracing tab, or a trace the browser refuses,
-    is ``precondition_failed``."""
-    await _ensure_not_paused(app)
+    synthetic ``code`` marker ``[trace:start]`` fixes WHO started it, WHEN and on WHICH tab. A
+    second start on a tracing tab, or a trace the browser refuses, is ``precondition_failed``."""
     params: dict = {"tabId": tab_id, "code": "[trace:start]"}
     await _command(app, instance, protocol.CMD_START_TRACE, params,
                    auth_ctx=auth_ctx, expected_session=expected_session)
@@ -1799,7 +1473,7 @@ async def stop_trace(app, *, instance: str, tab_id: int,
     (see :func:`download_file`), named ``trace-<tab_id>-<ms>.json``. ``timeout_ms`` bounds the wait for the trace and the
     download together; clamped to EXECUTE_JS_MAX_TIMEOUT_MS and defaulting to that ceiling.
 
-    Teardown, so NOT refused while paused and not behind the checkbox. No trace on the tab — never
+    Teardown, so not behind the checkbox. No trace on the tab — never
     started, or the debugger detached mid-trace (the tab closed, DevTools opened) — is
     ``precondition_failed``."""
     wait_ms = _clamp_timeout_ms(app, timeout_ms)
@@ -1843,11 +1517,7 @@ async def navigate_tab(app, *, instance: str, tab_id: int, url: str,
     constant.
 
     The http/https edge guard is the extension's (§12: a caller must not be able to steer
-    a tab to ``data:``/``javascript:``). §7/§5 note: the
-    navigation's document change stamps the tab's activity clock, so a navigated tab reads
-    as freshly touched — it errs SAFE (a too-fresh tab is never wrongly closed) and
-    self-heals within IDLE_MINUTES."""
-    await _ensure_not_paused(app)
+    a tab to ``data:``/``javascript:``)."""
     params: dict = {"tabId": tab_id, "url": url}
     budget = None
     waiting = wait_until is not None and wait_until != "none"
@@ -1862,14 +1532,9 @@ async def navigate_tab(app, *, instance: str, tab_id: int, url: str,
         budget = _wait_budget_ms(app, wait_ms)  # same ordering rule as wait_for
     result = await _command(app, instance, protocol.CMD_NAVIGATE_TAB, params, auth_ctx=auth_ctx,
                             expected_session=expected_session, cmd_timeout_ms=budget)
-    # Carried before the answer is judged: the tab HAS moved, even for an `extension_too_old`.
-    lease = await _carry_lease(app, instance, tab_id, url)
     if not waiting:
-        # No wait asked for: the pre-wave answer, byte for byte. The extension's frame is a
-        # bare {ok:true} here, and the reset path (§8) — `rules_api.perform_reset`, which
-        # sends CMD_NAVIGATE_TAB itself rather than calling this verb — depends on the same
-        # shape at the layer below. A leased tab adds `lease`, nothing else.
-        return {"ok": True, "result": result, **lease}
+        # No wait asked for: the extension's frame is a bare {ok:true}, passed through.
+        return {"ok": True, "result": result}
     if "matched" not in result:
         # AN OLD EXTENSION CANNOT SAY "NO", so we must not say it for it. `navigate_tab` is
         # an OLD command carrying a NEW parameter: a pre-wave bundle ignores `waitUntil` as
@@ -1895,8 +1560,7 @@ async def navigate_tab(app, *, instance: str, tab_id: int, url: str,
         # SERVICE-SIDE ONLY, deliberately: nothing about this string ever crosses the
         # socket. The extension cannot produce it (an extension that could would not be the
         # one being described), so it is NOT a §6 `ERR_` constant and is not mirrored in
-        # `extension/src/constants.js` — the same standing as `"stopped"` and the codes
-        # `_tool_error_from_http` mints. A wire constant would have bought a second copy to
+        # `extension/src/constants.js`. A wire constant would have bought a second copy to
         # keep in sync for a value the far side can never send.
         raise ToolError(
             "extension_too_old",
@@ -1909,7 +1573,6 @@ async def navigate_tab(app, *, instance: str, tab_id: int, url: str,
         "matched": bool(result.get("matched")),
         "elapsed_ms": int(result.get("elapsedMs") or 0),
         **_clamp_note(app, timeout_ms),
-        **lease,
     }
 
 
@@ -1921,9 +1584,8 @@ async def download_file(app, *, instance: str, url: str, filename: str | None = 
     FIXED-FUNCTION like :func:`navigate_tab`: ``url`` is DATA handed to ``chrome.downloads.download``,
     never source spliced into a page eval — so this verb is NOT behind the execute_js checkbox, has
     NO ``js_audit`` row and is not in ``_AUDITED_COMMANDS`` (there is no checkbox and nothing to
-    reconstruct). It IS gated by the stop switch here (:func:`_ensure_not_paused`), like every verb
-    that reaches the browser, and it carries the extension's http/https edge guard — a non-http url
-    is ``precondition_failed`` and nothing is downloaded.
+    reconstruct). It carries the extension's http/https edge guard — a non-http url is
+    ``precondition_failed`` and nothing is downloaded.
 
     WHY ``chrome.downloads`` and not ``curl``: the MCP server runs REMOTELY (a container on nebula)
     while the extension — and the laptop's disk — are elsewhere, so the server cannot write the file
@@ -1938,7 +1600,6 @@ async def download_file(app, *, instance: str, url: str, filename: str | None = 
     that overruns ``timeout_ms`` returns a DEFINITE failure (``precondition_failed``) while the
     browser may keep downloading it — the verb never hangs and never cancels the transfer.
     """
-    await _ensure_not_paused(app)
     # An omitted timeout means "the ceiling", the same choice wait_for / navigate_tab make: a
     # download with no stated length wants the longest the operator permits, not the ordinary
     # command budget.
@@ -1981,14 +1642,12 @@ async def wake_tab(app, *, instance: str, tab_id: int, auth_ctx: str | None = No
     answer to ``tab_discarded``, and mind the race where the tab self-woke between the failed verb
     and this call. An agent recovering from ``tab_discarded`` confirms the wake via ``was_discarded``.
 
-    This is a MUTATION (it reloads the tab), so it sits behind the stop switch
-    (:func:`_ensure_not_paused`) like ``navigate_tab``. But the reload is a FIXED action, not
-    arbitrary code, so it carries NO execute_js checkbox and writes NO ``js_audit`` row — again like
-    ``navigate_tab``. The extension polls ``status`` inside a bounded deadline; we hand it the
+    This is a MUTATION (it reloads the tab), like ``navigate_tab``. But the reload is a FIXED
+    action, not arbitrary code, so it carries NO execute_js checkbox and writes NO ``js_audit``
+    row — again like ``navigate_tab``. The extension polls ``status`` inside a bounded deadline; we hand it the
     ``EXECUTE_JS_MAX_TIMEOUT_MS`` ceiling and a socket budget that OUTLIVES that deadline
     (:func:`_wait_budget_ms`), the same ordering rule as ``wait_for`` / ``navigate_tab {waitUntil}``,
     so the command does not time out on the wire before the page can finish loading."""
-    await _ensure_not_paused(app)
     wait_ms = app.state.settings.execute_js_max_timeout_ms
     params = {"tabId": tab_id, "timeoutMs": wait_ms}
     result = await _command(
@@ -1999,18 +1658,16 @@ async def wake_tab(app, *, instance: str, tab_id: int, auth_ctx: str | None = No
     return {"ok": True, "was_discarded": bool(result.get("wasDiscarded"))}
 
 
-# --- relocate: synchronous open + guarded source close in one call (§11) ---------
-def _read_relocate_inputs(instance_from: str, tab_id: int, instance_to: str):
-    """Reader ``fn(conn)``: the source tab row (incl. pinned/audible/active), both
-    instances' current sessions, and the SOURCE instance's focused window id.
+# --- relocate: open the copy, check it, close the source, in one call (§11) ----------
+def _read_relocate_inputs(instance_from: str, tab_id: int):
+    """Reader ``fn(conn)``: the source tab row (incl. pinned/audible/active), the source
+    instance's current session and its focused window id.
 
-    Returns ``(tab, session_from, session_to, focused_window_id_from)`` where ``tab`` is
-    the source tabs row (or None). The sessions come from the ``instances`` mirror; the
-    caller prefers a live ``ConnState`` session when one exists (same order phase A uses).
-    ``pinned`` / ``audible`` / ``active`` and ``focused_window_id_from`` are read so
-    the caller can refuse a source that phase B's step-4 close guards could never close —
-    BEFORE it opens an un-closeable copy."""
-    import sqlite3
+    Returns ``(tab, session_from, focused_window_id_from)`` where ``tab`` is the source
+    tabs row (or None). The session comes from the ``instances`` mirror; the caller
+    prefers a live ``ConnState`` session when one exists. ``pinned`` / ``audible`` /
+    ``active`` and ``focused_window_id_from`` are read so the caller can refuse a source
+    it must not move BEFORE it opens a copy."""
 
     def _fn(conn: sqlite3.Connection):
         conn.row_factory = sqlite3.Row
@@ -2020,20 +1677,13 @@ def _read_relocate_inputs(instance_from: str, tab_id: int, instance_to: str):
             "FROM tabs WHERE instance_id = ? AND tab_id = ?",
             (instance_from, tab_id),
         ).fetchone()
-        rows = {
-            r["id"]: r
-            for r in conn.execute(
-                "SELECT id, session_id, focused_window_id FROM instances "
-                "WHERE id IN (?, ?)",
-                (instance_from, instance_to),
-            ).fetchall()
-        }
-        src = rows.get(instance_from)
-        dst = rows.get(instance_to)
+        src = conn.execute(
+            "SELECT session_id, focused_window_id FROM instances WHERE id = ?",
+            (instance_from,),
+        ).fetchone()
         return (
             tab,
             src["session_id"] if src is not None else None,
-            dst["session_id"] if dst is not None else None,
             src["focused_window_id"] if src is not None else None,
         )
 
@@ -2042,12 +1692,11 @@ def _read_relocate_inputs(instance_from: str, tab_id: int, instance_to: str):
 
 def _read_bulk_relocate_inputs(instance_from: str, tab_ids: list[int], instance_to: str):
     """Reader ``fn(conn)`` for the BULK relocate: every source tab row keyed by
-    ``tab_id``, both instances' sessions, the source's focused window id, AND the set of
-    FULL url strings the TARGET already holds (for the batch dedup).
+    ``tab_id``, the source's session and focused window id, AND the set of FULL url
+    strings the TARGET already holds (for the batch dedup).
 
-    Returns ``(tabs_by_id, session_from, session_to, focused_window_id_from, target_urls)``.
+    Returns ``(tabs_by_id, session_from, focused_window_id_from, target_urls)``.
     One read for the whole list — the per-item work in the loop touches no DB."""
-    import sqlite3
 
     def _fn(conn: sqlite3.Connection):
         conn.row_factory = sqlite3.Row
@@ -2059,15 +1708,10 @@ def _read_bulk_relocate_inputs(instance_from: str, tab_ids: list[int], instance_
             (instance_from, *tab_ids),
         ).fetchall()
         tabs_by_id = {r["tab_id"]: r for r in tab_rows}
-        rows = {
-            r["id"]: r
-            for r in conn.execute(
-                "SELECT id, session_id, focused_window_id FROM instances WHERE id IN (?, ?)",
-                (instance_from, instance_to),
-            ).fetchall()
-        }
-        src = rows.get(instance_from)
-        dst = rows.get(instance_to)
+        src = conn.execute(
+            "SELECT session_id, focused_window_id FROM instances WHERE id = ?",
+            (instance_from,),
+        ).fetchone()
         target_urls = {
             r["url"]
             for r in conn.execute(
@@ -2077,7 +1721,6 @@ def _read_bulk_relocate_inputs(instance_from: str, tab_ids: list[int], instance_
         return (
             tabs_by_id,
             src["session_id"] if src is not None else None,
-            dst["session_id"] if dst is not None else None,
             src["focused_window_id"] if src is not None else None,
             target_urls,
         )
@@ -2085,35 +1728,74 @@ def _read_bulk_relocate_inputs(instance_from: str, tab_ids: list[int], instance_
     return _fn
 
 
+def _source_refusal(tab, focused_window_id_from) -> str | None:
+    """Why a source tab is not moved, or ``None``. A pinned or audible source would be
+    refused by the close's own ``notPinned`` / ``notAudible`` guards, so opening its copy
+    first would leave two tabs; an active tab in the focused window is the one the human
+    is looking at. All three are refused BEFORE the copy is opened."""
+    if tab["pinned"]:
+        return "pinned"
+    if tab["audible"]:
+        return "audible"
+    if tab["active"] and tab["window_id"] is not None and tab["window_id"] == focused_window_id_from:
+        return "active_in_focus"
+    return None
+
+
+def _copy_open_params(tab, now: int) -> dict:
+    """The ``open_tab`` frame (or item) for a source's copy: background, unpinned, with
+    the source's activity clocks as seeds so the copy reports the source's age."""
+    return {
+        "url": tab["url"], "pinned": False, "active": False,
+        "seed_age_ms": now - tab["last_active_at"],
+        "seed_opened_ago_ms": now - tab["opened_at"],
+        "seed_age_unknown": bool(tab["age_unknown"]),
+    }
+
+
+def _upsert_copy_tab(conn: sqlite3.Connection, *, instance_id, tab_id, window_id, tab, now):
+    """UPSERT the copy's ``tabs`` row, clocks INHERITED from the source, so the mirror
+    shows the copy before the next snapshot does. UPSERT (never bare INSERT): a snapshot
+    answered after ``open_tab`` may already hold this row (§6)."""
+    conn.execute(
+        "INSERT INTO tabs (instance_id, tab_id, window_id, url, title, fav_icon_url, "
+        "pinned, active, opened_at, last_active_at, age_unknown, self_navigating, "
+        "audible, updated_at) VALUES (?,?,?,?,?,NULL,0,0,?,?,?,0,0,?) "
+        "ON CONFLICT(instance_id, tab_id) DO UPDATE SET "
+        "window_id=excluded.window_id, url=excluded.url, title=excluded.title, "
+        "opened_at=excluded.opened_at, last_active_at=excluded.last_active_at, "
+        "age_unknown=excluded.age_unknown, updated_at=excluded.updated_at",
+        (
+            instance_id, tab_id, window_id, tab["url"], tab["title"],
+            tab["opened_at"], tab["last_active_at"], tab["age_unknown"], now,
+        ),
+    )
+
+
+def _delete_source_tab(conn: sqlite3.Connection, instance_id: str, tab_id: int) -> None:
+    """Drop the closed source tab from the mirror so the verb's own view is consistent
+    at once (the next snapshot would remove it anyway)."""
+    conn.execute(
+        "DELETE FROM tabs WHERE instance_id = ? AND tab_id = ?", (instance_id, tab_id)
+    )
+
+
 async def relocate_tab(app, *, instance_from: str, tab_id: int | None = None,
                        tab_ids: list[int] | None = None, instance_to: str,
                        auth_ctx: str | None = None,
                        expected_session_from: str | None = None) -> dict:
-    """MCP-initiated relocation, completed SYNCHRONOUSLY in one call.
+    """Move a tab between instances in ONE call: open a copy in the target, check the copy
+    exists, then close the source.
 
-    The MCP verb attempts BOTH phases: phase A opens the copy in the target and
-    writes the live ``relocate`` row, and a synchronous phase B closes the
-    source under §7's step-4 volatile close guards. It walks this state machine:
+    * ``done``  — the source closed (or was already gone); the source mirror row is removed;
+    * ``half``  — the copy is open but the source was NOT closed, with a ``reason``: it turned
+      pinned/audible (``precondition_failed``), the copy vanished before the close
+      (``copy_gone``), or the close is uncertain (``no_connection`` / ``timeout`` /
+      ``stale_session``). Both tabs may now exist — re-read ``list_tabs``.
 
-    * ``opening``  — the guards pass and the copy is opened;
-    * ``closing``  — the copy is open, the rows are written, the source close is sent;
-    * ``done``     — the source closed: the pair ``relocate``(done) + ``relocate_close``
-      (done) is journalled and the source mirror row is removed;
-    * ``half``     — the copy is open but the source close could not be completed
-      (precondition / uncertain / copy vanished): a normal state, NOT an error — the
-      source is left alive and the pass's phase B / reconcile finishes it later.
-
-    The curator pass stays two-phase. Undo works
-    through a synthetic ``pass_id`` (``mcp-<uuid>``) stamped on both halves and returned
-    as ``undo_pass_id`` — no ``passes`` row is written, so metrics and ``_read_last_pass``
-    never see it and a double undo is safe (``restored_at`` → ``already_undone``).
-
-    ``tab_ids`` relocates a LIST as one unit: ONE ``open_tab {items}`` frame to the
-    target then ONE ``close_tab {items}`` frame to the source, each item running the single-tab
-    machinery independently and getting its own ``status`` (done/half). The whole call
-    shares ONE ``pass_id`` so ``undo_pass_id`` reverses the batch as a unit. See
-    :func:`_relocate_bulk`."""
-    await _ensure_not_paused(app)  # guard 1: the stop switch — a paused curator refuses.
+    ``tab_ids`` relocates a LIST: ONE ``open_tab {items}`` frame to the target, ONE
+    ``get_tab {items}`` copy check, then ONE ``close_tab {items}`` frame to the source, each
+    item getting its own ``status``. See :func:`_relocate_bulk`."""
     _require_exactly_one_target(tab_id, tab_ids)
     if tab_ids is not None:
         return await _relocate_bulk(
@@ -2122,27 +1804,20 @@ async def relocate_tab(app, *, instance_from: str, tab_id: int | None = None,
         )
     db, registry = app.state.db, app.state.ext_registry
 
-    tab, db_session_from, db_session_to, focused_window_id_from = await db.read(
-        _read_relocate_inputs(instance_from, tab_id, instance_to)
+    tab, db_session_from, focused_window_id_from = await db.read(
+        _read_relocate_inputs(instance_from, tab_id)
     )
-    if tab is None:  # guard 2: the tab must be in the mirror.
+    if tab is None:  # the tab must be in the mirror.
         raise ToolError("no_such_tab", f"no mirrored tab {tab_id} on {instance_from}")
 
-    # Prefer the live ConnState session (freshest), fall back to the mirror — the
-    # same precedence phase A uses. These sessions are recorded on the relocate row;
-    # the pass only completes it while BOTH still match (mirror.py liveness rule).
+    # Session epoch — SOURCE side, a pre-check BEFORE any copy is opened (the live
+    # ConnState session wins over the mirror). A mismatch means the source browser has
+    # restarted since the agent read the session and its ``tab_id`` is from a dead epoch:
+    # refuse with ``stale_session`` and touch nothing. The source close below STAMPS
+    # ``expected_session_from``, so a restart AFTER this check is refused by the extension
+    # edge, not acted on.
     cs_from = registry.get(instance_from)
-    cs_to = registry.get(instance_to)
     session_from = cs_from.session_id if cs_from is not None else db_session_from
-    session_to = cs_to.session_id if cs_to is not None else db_session_to
-
-    # guard 3, session epoch — SOURCE side. A pre-check BEFORE phase A opens any copy:
-    # a mismatch means the source browser has restarted since the agent read the session,
-    # its ``tab_id`` is from a dead epoch, and relocating it would copy a stale tab and
-    # later close the wrong one. Refuse with ``stale_session`` and touch nothing. The
-    # recorded ``session_id_from`` still carries this epoch onto the relocate row, and the
-    # synchronous source close below STAMPS ``expected_session_from`` (see step 6) so a
-    # source restart AFTER this check is refused by the extension edge, not acted on.
     if expected_session_from is not None and expected_session_from != session_from:
         raise ToolError(
             protocol.ERR_STALE_SESSION,
@@ -2150,139 +1825,47 @@ async def relocate_tab(app, *, instance_from: str, tab_id: int | None = None,
             "(the source browser restarted); relocation refused",
         )
 
-    # guard 4: a pinned / audible / active-in-focused-window source can NEVER be
-    # closed by phase B's step-4 close guards (notPinned / notAudible / not-active-in-
-    # focus). Opening the copy first and only THEN discovering the source is un-closeable
-    # would leave the copy live and strike the source pair toward quarantine on every
-    # refused close. Refuse BEFORE ``open_tab`` — nothing is opened, nothing written.
-    if tab["pinned"]:
+    refusal = _source_refusal(tab, focused_window_id_from)
+    if refusal is not None:
+        what = "active in the focused window" if refusal == "active_in_focus" else refusal
         raise ToolError(
             protocol.ERR_PRECONDITION_FAILED,
-            f"source tab {tab_id} on {instance_from} is pinned; not relocatable",
-        )
-    if tab["audible"]:
-        raise ToolError(
-            protocol.ERR_PRECONDITION_FAILED,
-            f"source tab {tab_id} on {instance_from} is audible; not relocatable",
-        )
-    if (
-        tab["active"]
-        and tab["window_id"] is not None
-        and tab["window_id"] == focused_window_id_from
-    ):
-        raise ToolError(
-            protocol.ERR_PRECONDITION_FAILED,
-            f"source tab {tab_id} on {instance_from} is active in the focused window; "
-            "not relocatable",
+            f"source tab {tab_id} on {instance_from} is {what}; not relocatable",
         )
 
     now = _now_ms()
     url = tab["url"]
-    url_norm = normalize_url(url)
-    seed_age_ms = now - tab["last_active_at"]
-    seed_opened_ago_ms = now - tab["opened_at"]
 
-    # step 2: phase A — open the copy in the target (async, outside any txn).
+    # Open the copy in the target.
     result = await _command(
-        app, instance_to, protocol.CMD_OPEN_TAB,
-        {
-            "url": url, "pinned": False, "active": False,
-            "seed_age_ms": seed_age_ms, "seed_opened_ago_ms": seed_opened_ago_ms,
-            "seed_age_unknown": bool(tab["age_unknown"]),
-        },
-        auth_ctx=auth_ctx,
+        app, instance_to, protocol.CMD_OPEN_TAB, _copy_open_params(tab, now), auth_ctx=auth_ctx,
     )
     tab_id_to = result.get("tabId")
-    window_id_to = result.get("windowId")
-    # Same guard as phase A: never write a relocate row pointing at a
-    # non-int copy id — a live row aimed at a phantom copy. Better no row at all.
     if not isinstance(tab_id_to, int) or isinstance(tab_id_to, bool):
         raise ToolError(
             "open_failed", f"open_tab returned no integer tabId ({tab_id_to!r})"
         )
+    window_id_to = result.get("windowId")
+    await db.write(lambda c: _upsert_copy_tab(
+        c, instance_id=instance_to, tab_id=tab_id_to, window_id=window_id_to, tab=tab, now=now,
+    ))
+    base = {"ok": True, "tab_id_to": tab_id_to, "instance_to": instance_to}
 
-    # The synthetic pass id — ONE per verb call, generated BEFORE the insert (never
-    # from lastrowid) and stamped on BOTH halves so ``undo_pass`` reaches the pair via
-    # ``_read_pass_actions``.
-    pass_id = f"mcp-{uuid4()}"
-
-    # The seed clocks the copy inherits from the source (so it is not "younger" for
-    # dedup/idle/singleton), mirroring phase A's copy-tab row.
-    seed = SimpleNamespace(
-        url=url, title=tab["title"], opened_at=tab["opened_at"],
-        last_active_at=tab["last_active_at"], age_unknown=tab["age_unknown"],
-    )
-
-    # steps 3+4: ONE transaction — the copy's mirror row + the live ``relocate``(done)
-    # row + the ``relocate_close``(pending) marker. These are written TOGETHER (not in two
-    # commits) on purpose: ``load_mirror`` treats a ``relocate`` with no done/pending
-    # relocate_close as a LIVE phase-B candidate (mirror.py), so a relocate committed
-    # WITHOUT its pending marker — even for one await tick — would let a concurrent pass
-    # (passes are not serialized against MCP verbs) capture that mirror and issue its own
-    # source close, racing this verb's step-6 close. The pending marker is phase B's
-    # at-least-once pattern: written BEFORE the browser close so a crash between a
-    # successful close and the completion write never leaves the source closed with no
-    # journal row. A concurrent pass's reconcile will not touch this pending row while the
-    # verb may still be awaiting the close — ``read_pending_closes`` skips rows younger
-    # than the open+get_tab+close round-trip budget.
-    def _write_pair(conn):
-        # Reuse phase A's copy-tab UPSERT so the copy's mirror row is identical.
-        from src.curator.phases import _insert_copy_tab
-
-        _insert_copy_tab(
-            conn, instance_id=instance_to, tab_id=tab_id_to, window_id=window_id_to,
-            tab=seed, now=now,
-        )
-        relocate_id = insert_action(
-            conn, ts=now, kind="relocate", status="done", initiator="mcp",
-            pass_id=pass_id,
-            instance_from=instance_from, instance_to=instance_to,
-            tab_id=tab["tab_id"], session_id_from=session_from,
-            tab_id_to=tab_id_to, session_id_to=session_to,
-            decision="mcp_relocate",
-            src_opened_at=tab["opened_at"], src_last_active_at=tab["last_active_at"],
-            src_age_unknown=tab["age_unknown"],
-            url=url, url_norm=url_norm, title=tab["title"], pinned=0,
-        )
-        close_id = insert_action(
-            conn, ts=now, kind="relocate_close", status="pending", initiator="mcp",
-            pass_id=pass_id, origin_action_id=relocate_id,
-            instance_from=instance_from, instance_to=instance_to,
-            tab_id=tab["tab_id"], session_id_from=session_from,
-            tab_id_to=tab_id_to, session_id_to=session_to,
-            url=url, url_norm=url_norm, title=tab["title"],
-        )
-        return relocate_id, close_id
-
-    action_id, pending_id = await db.write(_write_pair)
-    base = {
-        "ok": True, "action_id": action_id, "tab_id_to": tab_id_to,
-        "instance_to": instance_to, "undo_pass_id": pass_id,
-    }
-
-    # step 5: COPY CHECK — the copy must still exist before we close the source. A target
-    # restart in the window between the open and now would have destroyed the copy;
-    # closing the source then loses the tab irrecoverably. ``get_tab`` to the TARGET (no
-    # ``expected_session`` — reading a restarted target is fine). ``no_such_tab`` ⇒
-    # degrade to ``half`` (``copy_gone``), source untouched. The leftover ``pending``
-    # relocate_close is resolved by a later pass's reconcile (source present ⇒ abandoned;
-    # the relocate then re-enters ``live_relocations`` and phase B abandons it once its own
-    # ``get_tab`` also finds the copy gone) — self-healing, never a closed source.
+    # COPY CHECK — the copy must still exist before the source is closed. A target restart
+    # between the open and now would have destroyed it, and closing the source then loses
+    # the tab irrecoverably. ``get_tab`` to the TARGET carries no ``expected_session``:
+    # reading a restarted target is fine.
     try:
         await _command(
-            app, instance_to, protocol.CMD_GET_TAB, {"tabId": tab_id_to},
-            auth_ctx=auth_ctx,
+            app, instance_to, protocol.CMD_GET_TAB, {"tabId": tab_id_to}, auth_ctx=auth_ctx,
         )
     except ToolError as exc:
         reason = "copy_gone" if exc.code == protocol.ERR_NO_SUCH_TAB else exc.code
         return {**base, "status": "half", "reason": reason}
 
-    # step 6: close the SOURCE with the step-4 volatile guards — url / notAudible /
-    # notPinned — but deliberately NO ``minIdleMs``. The idle threshold protects AUTOMATION
-    # from a tab a human is using; here the agent explicitly chose this tab, and minIdleMs
-    # would refuse exactly the tab it asked to move. ``expected_session_from`` is stamped so a
-    # source restart between the guard-3 pre-check and here is refused (``stale_session``)
-    # by the extension edge instead of closing the wrong tab.
+    # Close the SOURCE with the volatile guards — url / notAudible / notPinned. There is
+    # deliberately no idle-age guard: the agent chose this tab, and an idle threshold would
+    # refuse exactly the tab it asked to move.
     expect = {"url": url, "notAudible": True, "notPinned": True}
     try:
         await _command(
@@ -2291,37 +1874,16 @@ async def relocate_tab(app, *, instance_from: str, tab_id: int | None = None,
             auth_ctx=auth_ctx, expected_session=expected_session_from,
         )
     except ToolError as exc:
-        if exc.code == protocol.ERR_PRECONDITION_FAILED:
-            # The source turned pinned/audible/active — it did NOT close. Fail the pending
-            # row; the relocation stays a live ``half`` and the pass's phase B retries it
-            # (a FAILED relocate_close does not retire the relocate row, mirror.py).
-            await db.write(
-                lambda c: set_action_status(c, pending_id, "failed", reason=exc.code)
-            )
-            return {**base, "status": "half", "reason": exc.code}
         if exc.code == protocol.ERR_NO_SUCH_TAB:
             # The source is already gone (someone closed it): the goal is reached.
-            # Complete the relocation — pending → done — and drop the stale source row so
-            # it is not left live.
-            def _done_gone(conn):
-                set_action_status(
-                    conn, pending_id, "done", reason=protocol.ERR_NO_SUCH_TAB
-                )
-                _delete_source_tab(conn, instance_from, tab["tab_id"])
-
-            await db.write(_done_gone)
+            await db.write(lambda c: _delete_source_tab(c, instance_from, tab["tab_id"]))
             return {**base, "status": "done"}
-        # Connection-class (no_connection / timeout) or a stale-session refusal: the close
-        # is UNCERTAIN or did not happen. Leave the ``pending`` row for the next pass's
-        # reconcile and report ``half`` with the code.
+        # precondition_failed (the source turned pinned/audible or left the url), or a
+        # connection-class / stale-session failure: the source did not close, or it is
+        # UNKNOWN whether it did.
         return {**base, "status": "half", "reason": exc.code}
 
-    # The source closed => complete: pending → done, drop the source mirror row.
-    def _done(conn):
-        set_action_status(conn, pending_id, "done")
-        _delete_source_tab(conn, instance_from, tab["tab_id"])
-
-    await db.write(_done)
+    await db.write(lambda c: _delete_source_tab(c, instance_from, tab["tab_id"]))
     return {**base, "status": "done"}
 
 
@@ -2329,44 +1891,36 @@ async def _relocate_bulk(app, *, instance_from: str, tab_ids: list[int], instanc
                          auth_ctx: str | None, expected_session_from: str | None) -> dict:
     """Relocate a LIST from ``instance_from`` to ``instance_to`` in THREE frames.
 
-    ONE ``open_tab {items}`` to the target, ONE ``get_tab {items}`` copy-check to the target,
-    then ONE ``close_tab {items}`` to the source; each item runs the single-tab synchronous machinery
-    independently. The whole call shares ONE ``pass_id = mcp-<uuid>``, so undo reverses the
-    batch as a unit.
+    ONE ``open_tab {items}`` to the target, ONE ``get_tab {items}`` copy check to the target,
+    then ONE ``close_tab {items}`` to the source; each item runs the single-tab machinery
+    independently.
 
     Per-item outcome (``results[i]`` keyed by position in ``tab_ids``):
 
-    * a source that phase B could NEVER close — pinned / audible / active-in-focus — is
-      refused BEFORE its copy opens: ``ok:false`` (opening an un-closeable copy would
-      strike the pair toward quarantine on every refused close, as in the single form's guard 4);
-    * DEDUP is required: ``decide`` protects a pass from opening two copies of one address,
-      but this ``open_tab {items}`` frame has no such guard — five sources with one url
-      would make five permanent copies. Items are deduped by FULL url string against BOTH
-      what the target already holds AND earlier kept items in this batch; a dropped item
-      gets ``ok:false, error:"duplicate"``;
-    * an item whose phase A (open) failed gets ``ok:false``;
+    * a pinned / audible / active-in-focus source is refused BEFORE its copy opens:
+      ``ok:false`` with ``reason`` (as in the single form);
+    * DEDUP: the ``open_tab {items}`` frame has no guard of its own, so five sources with one
+      url would make five copies. Items are deduped by FULL url string against BOTH what the
+      target already holds AND earlier kept items in this batch; a dropped item gets
+      ``ok:false, error:"duplicate"``;
+    * an item whose open failed gets ``ok:false``;
     * an opened copy whose source closed is ``ok:true, status:"done"``; one whose source
-      close could not complete is ``ok:true, status:"half"`` — a normal state, the
-      pass's phase B finishes it later;
+      close could not complete is ``ok:true, status:"half"`` with a ``reason``;
     * an opened copy that VANISHED before the source close (a target restart caught by the
-      get_tab copy-check) is ``ok:true, status:"half", reason:"copy_gone"`` — its source is
-      NOT closed and its relocate_close is left ``pending`` (reconcile abandons it once it
-      finds the source present), never an irrecoverable loss.
+      copy check) is ``ok:true, status:"half", reason:"copy_gone"`` — its source is NOT
+      closed, never an irrecoverable loss.
 
-    ``timeout`` / ``no_connection`` on either frame is UNKNOWN. On the OPEN frame nothing is
-    written and the ToolError propagates; on the CLOSE frame the copies are already open
-    and the ``pending`` rows written, so every live item is reported ``half`` (the pass's
-    reconcile completes them) rather than raising — but the caller must still treat the
-    connection-class ``reason`` as UNKNOWN and re-read ``list_tabs``, never blind-retry."""
+    ``timeout`` / ``no_connection`` on either frame is UNKNOWN. On the OPEN frame the
+    ToolError propagates; on the CHECK or CLOSE frame the copies are already open, so every
+    live item is reported ``half`` with that code rather than raising — the caller must still
+    treat it as UNKNOWN and re-read ``list_tabs``, never blind-retry."""
     db, registry = app.state.db, app.state.ext_registry
 
-    tabs_by_id, db_session_from, db_session_to, focused_window_id_from, target_urls = await db.read(
+    tabs_by_id, db_session_from, focused_window_id_from, target_urls = await db.read(
         _read_bulk_relocate_inputs(instance_from, tab_ids, instance_to)
     )
     cs_from = registry.get(instance_from)
-    cs_to = registry.get(instance_to)
     session_from = cs_from.session_id if cs_from is not None else db_session_from
-    session_to = cs_to.session_id if cs_to is not None else db_session_to
 
     # Source-session pre-check for the WHOLE call (as the single form does): a restarted
     # source means every tab_id is from a dead epoch — refuse the batch, touch nothing.
@@ -2386,20 +1940,10 @@ async def _relocate_bulk(app, *, instance_from: str, tab_ids: list[int], instanc
         if tab is None:
             results[i] = {"index": i, "ok": False, "error": "no_such_tab", "tab_id": tid}
             continue
-        # Guard 4, per item: a pinned/audible/active-in-focus source can never be
-        # closed by phase B — do not open an un-closeable copy for it.
-        if tab["pinned"]:
+        refusal = _source_refusal(tab, focused_window_id_from)
+        if refusal is not None:
             results[i] = {"index": i, "ok": False, "error": protocol.ERR_PRECONDITION_FAILED,
-                          "reason": "pinned", "tab_id": tid}
-            continue
-        if tab["audible"]:
-            results[i] = {"index": i, "ok": False, "error": protocol.ERR_PRECONDITION_FAILED,
-                          "reason": "audible", "tab_id": tid}
-            continue
-        if (tab["active"] and tab["window_id"] is not None
-                and tab["window_id"] == focused_window_id_from):
-            results[i] = {"index": i, "ok": False, "error": protocol.ERR_PRECONDITION_FAILED,
-                          "reason": "active_in_focus", "tab_id": tid}
+                          "reason": refusal, "tab_id": tid}
             continue
         url = tab["url"]
         if url in target_urls or url in seen_urls:
@@ -2408,22 +1952,12 @@ async def _relocate_bulk(app, *, instance_from: str, tab_ids: list[int], instanc
         seen_urls.add(url)
         plan.append((i, tab))
 
-    if not plan:  # everything failed a guard or deduped — no pass, no rows.
-        return {"ok": True, "undo_pass_id": None, "results": results}
+    if not plan:  # everything failed a guard or deduped — nothing sent.
+        return {"ok": True, "results": results}
 
-    pass_id = f"mcp-{uuid4()}"
-
-    # Phase A: ONE open_tab {items} frame to the target. A frame-level failure
-    # (no_connection/timeout) raises here with nothing written — UNKNOWN, agent re-reads.
-    open_items = [
-        {
-            "url": tab["url"], "pinned": False, "active": False,
-            "seed_age_ms": now - tab["last_active_at"],
-            "seed_opened_ago_ms": now - tab["opened_at"],
-            "seed_age_unknown": bool(tab["age_unknown"]),
-        }
-        for (_i, tab) in plan
-    ]
+    # ONE open_tab {items} frame to the target. A frame-level failure (no_connection/timeout)
+    # raises here with nothing written — UNKNOWN, the agent re-reads.
+    open_items = [_copy_open_params(tab, now) for (_i, tab) in plan]
     open_result = await _command(
         app, instance_to, protocol.CMD_OPEN_TAB, {"items": open_items}, auth_ctx=auth_ctx
     )
@@ -2439,100 +1973,55 @@ async def _relocate_bulk(app, *, instance_from: str, tab_ids: list[int], instanc
             continue
         live.append((i, tab, tid_to, r.get("windowId")))
 
-    if not live:  # every copy failed to open — nothing to close, no rows to write.
-        return {"ok": True, "undo_pass_id": None, "results": results}
+    if not live:  # every copy failed to open — nothing to close.
+        return {"ok": True, "results": results}
 
-    # Steps 3+4 for every live item in ONE transaction: the copy's mirror row + the live
-    # ``relocate``(done) + the ``relocate_close``(pending) marker (the at-least-once
-    # discipline of the single form, all under the shared pass_id).
-    def _write_pairs(conn):
-        from src.curator.phases import _insert_copy_tab
+    def _write_copies(conn):
+        for (_i, tab, tid_to, win_to) in live:
+            _upsert_copy_tab(
+                conn, instance_id=instance_to, tab_id=tid_to, window_id=win_to, tab=tab, now=now,
+            )
 
-        out: dict = {}
-        for (i, tab, tid_to, win_to) in live:
-            seed = SimpleNamespace(
-                url=tab["url"], title=tab["title"], opened_at=tab["opened_at"],
-                last_active_at=tab["last_active_at"], age_unknown=tab["age_unknown"],
-            )
-            _insert_copy_tab(
-                conn, instance_id=instance_to, tab_id=tid_to, window_id=win_to,
-                tab=seed, now=now,
-            )
-            url = tab["url"]
-            url_norm = normalize_url(url)
-            relocate_id = insert_action(
-                conn, ts=now, kind="relocate", status="done", initiator="mcp",
-                pass_id=pass_id, instance_from=instance_from, instance_to=instance_to,
-                tab_id=tab["tab_id"], session_id_from=session_from,
-                tab_id_to=tid_to, session_id_to=session_to, decision="mcp_relocate",
-                src_opened_at=tab["opened_at"], src_last_active_at=tab["last_active_at"],
-                src_age_unknown=tab["age_unknown"], url=url, url_norm=url_norm,
-                title=tab["title"], pinned=0,
-            )
-            close_id = insert_action(
-                conn, ts=now, kind="relocate_close", status="pending", initiator="mcp",
-                pass_id=pass_id, origin_action_id=relocate_id,
-                instance_from=instance_from, instance_to=instance_to,
-                tab_id=tab["tab_id"], session_id_from=session_from,
-                tab_id_to=tid_to, session_id_to=session_to,
-                url=url, url_norm=url_norm, title=tab["title"],
-            )
-            out[i] = (relocate_id, close_id)
-        return out
-
-    pair_ids = await db.write(_write_pairs)
+    await db.write(_write_copies)
 
     def _base(i, tab, tid_to):
         return {"index": i, "ok": True, "tab_id_to": tid_to, "instance_to": instance_to,
-                "undo_pass_id": pass_id, "tab_id": tab["tab_id"]}
+                "tab_id": tab["tab_id"]}
 
-    # COPY CHECK (the single form's guard, per item, over the batch): before closing any source,
-    # confirm every copy still exists on the target. A target restart between phase A and
-    # now would have destroyed the copies; the phase B close still matches
-    # expect{url,notAudible,notPinned} and would delete the sources — an IRRECOVERABLE loss
-    # with no pending row left to reconcile. ONE get_tab {items} to the target, NO
-    # ``expected_session`` (reading a restarted target is fine, as the single form does). This
-    # makes bulk relocate 3 frames (open, get_tab, close) — consistent with the single form's 3 commands;
-    # correctness over the 2-frame budget.
+    # COPY CHECK (the single form's, per item, over the batch): before closing any source,
+    # confirm every copy still exists on the target — a target restart would have destroyed
+    # them, and closing the sources then is an IRRECOVERABLE loss. ONE get_tab {items} to the
+    # target, NO ``expected_session`` (reading a restarted target is fine).
     check_items = [{"tabId": tid_to} for (_i, _tab, tid_to, _win) in live]
     try:
         check_result = await _command(
             app, instance_to, protocol.CMD_GET_TAB, {"items": check_items}, auth_ctx=auth_ctx,
         )
     except ToolError as exc:
-        # Frame-level failure (no_connection / timeout to the target) — UNKNOWN for the whole
-        # frame. Sources untouched, ``pending`` rows left; mark every live item ``half`` and
-        # return (mirror of the close-frame-failure branch below).
+        # Frame-level failure — UNKNOWN for the whole frame. Sources untouched.
         for (i, tab, tid_to, _win) in live:
             results[i] = {**_base(i, tab, tid_to), "status": "half", "reason": exc.code}
-        return {"ok": True, "undo_pass_id": pass_id, "results": results}
+        return {"ok": True, "results": results}
 
     checked = _reconcile_bulk_results(check_result.get("results"), check_items)
-    present: list = []  # (orig_index, tab, tab_id_to, window_id_to) whose copy is confirmed
-    for j, (i, tab, tid_to, win_to) in enumerate(live):
+    present: list = []  # (orig_index, tab, tab_id_to) whose copy is confirmed
+    for j, (i, tab, tid_to, _win) in enumerate(live):
         if checked[j].get("ok"):
-            present.append((i, tab, tid_to, win_to))
+            present.append((i, tab, tid_to))
         else:
-            # The copy vanished (target restart): degrade to half/copy_gone, DO NOT close the
-            # source, and LEAVE its relocate_close pending — reconcile finds the source present
-            # and abandons it. Only confirmed copies proceed to phase B.
+            # The copy vanished (target restart): DO NOT close the source.
             results[i] = {**_base(i, tab, tid_to), "status": "half", "reason": "copy_gone"}
 
-    if not present:  # every copy vanished — no source to close, pending rows left for reconcile.
-        return {"ok": True, "undo_pass_id": pass_id, "results": results}
+    if not present:  # every copy vanished — no source to close.
+        return {"ok": True, "results": results}
 
-    # Phase B: ONE close_tab {items} frame to the SOURCE, stamped with the pinned
-    # epoch. The step-4 guards (url/notAudible/notPinned, deliberately NO minIdleMs — the
-    # agent explicitly chose these tabs) ride per item.
-    close_items = []
-    close_map = []  # (orig_index, tab, close_id, tab_id_to)
-    for (i, tab, tid_to, _win_to) in present:
-        close_items.append({
-            "tabId": tab["tab_id"],
-            "expect": {"url": tab["url"], "notAudible": True, "notPinned": True},
-        })
-        close_map.append((i, tab, pair_ids[i][1], tid_to))
-
+    # ONE close_tab {items} frame to the SOURCE, stamped with the pinned epoch. The volatile
+    # guards (url/notAudible/notPinned; deliberately no idle-age guard — the agent
+    # explicitly chose these tabs) ride per item.
+    close_items = [
+        {"tabId": tab["tab_id"], "expect": {"url": tab["url"], "notAudible": True, "notPinned": True}}
+        for (_i, tab, _tid_to) in present
+    ]
     try:
         close_result = await _command(
             app, instance_from, protocol.CMD_CLOSE_TAB, {"items": close_items},
@@ -2540,206 +2029,36 @@ async def _relocate_bulk(app, *, instance_from: str, tab_ids: list[int], instanc
         )
     except ToolError as exc:
         # Frame-level failure (no_connection / timeout / stale_session): the source close
-        # is UNKNOWN for the whole frame. Leave the ``pending`` rows for the pass's
-        # reconcile and report every live item ``half`` with the code.
-        for (i, tab, _cid, tid_to) in close_map:
+        # is UNKNOWN for the whole frame.
+        for (i, tab, tid_to) in present:
             results[i] = {**_base(i, tab, tid_to), "status": "half", "reason": exc.code}
-        return {"ok": True, "undo_pass_id": pass_id, "results": results}
+        return {"ok": True, "results": results}
 
     closed = _reconcile_bulk_results(close_result.get("results"), close_items)
-
-    # Resolve each live item and apply ALL pending-row transitions in one transaction.
-    resolutions: list = []  # ("done"|"done_gone"|"failed", close_id[, iid, tab_id][, reason])
-    for k, (i, tab, close_id, tid_to) in enumerate(close_map):
+    gone: list = []  # source tab ids to drop from the mirror
+    for k, (i, tab, tid_to) in enumerate(present):
         cr = closed[k]
-        if cr.get("ok"):
-            resolutions.append(("done", close_id, instance_from, tab["tab_id"]))
+        if cr.get("ok") or cr.get("error") == protocol.ERR_NO_SUCH_TAB:
+            # Closed now, or already gone: the goal is reached.
+            gone.append(tab["tab_id"])
             results[i] = {**_base(i, tab, tid_to), "status": "done"}
-        elif cr.get("error") == protocol.ERR_NO_SUCH_TAB:
-            # The source is already gone: the goal is reached — complete it.
-            resolutions.append(("done_gone", close_id, instance_from, tab["tab_id"]))
-            results[i] = {**_base(i, tab, tid_to), "status": "done"}
-        elif cr.get("error") == protocol.ERR_PRECONDITION_FAILED:
-            resolutions.append(("failed", close_id, protocol.ERR_PRECONDITION_FAILED))
-            results[i] = {**_base(i, tab, tid_to), "status": "half",
-                          "reason": protocol.ERR_PRECONDITION_FAILED}
-        else:  # no_result / connection-class / any other UNKNOWN per-item code: uncertain.
-            # Report ``half`` but LEAVE the row ``pending`` (append NO resolution) — reconcile
-            # checks the mirror. Never ``failed``, which a later pass would blindly retry; this
-            # mirrors the single form's UNKNOWN/connection-class close.
+        else:  # precondition_failed / no_result / connection-class: not closed, or UNKNOWN.
             reason = cr.get("error") or "no_result"
             results[i] = {**_base(i, tab, tid_to), "status": "half", "reason": reason}
 
-    def _apply(conn):
-        for res in resolutions:
-            if res[0] == "done":
-                set_action_status(conn, res[1], "done")
-                _delete_source_tab(conn, res[2], res[3])
-            elif res[0] == "done_gone":
-                set_action_status(conn, res[1], "done", reason=protocol.ERR_NO_SUCH_TAB)
-                _delete_source_tab(conn, res[2], res[3])
-            else:  # failed
-                set_action_status(conn, res[1], "failed", reason=res[2])
+    if gone:
+        def _drop(conn):
+            for tid in gone:
+                _delete_source_tab(conn, instance_from, tid)
 
-    await db.write(_apply)
-    return {"ok": True, "undo_pass_id": pass_id, "results": results}
-
-
-def _delete_source_tab(conn, instance_id: str, tab_id: int) -> None:
-    """Drop the closed source tab from the mirror so the verb's own view is consistent
-    at once (the next snapshot would remove it anyway). Mirrors the pass's ``_delete_tab``.
-    """
-    conn.execute(
-        "DELETE FROM tabs WHERE instance_id = ? AND tab_id = ?", (instance_id, tab_id)
-    )
-
-
-# --- exemptions: the agent's «не трогать» lease (§10/§11) --------------------
-#
-# The ``exemptions`` table and the pass's respect for it are OLD (``step4_passes`` skips a
-# tab whose instance+url carries a row with ``until`` in the future). What was missing is a
-# WRITER the agent can reach: only ``restore`` and ``/api/exemptions`` wrote rows, so a tab
-# an agent opened for a task could be collapsed by the very next pass, mid-task.
-#
-# Every rule below is IMPORTED from :mod:`src.api.exemptions`, never restated: the same
-# normalization, the same http(s)-with-a-host url check (a scheme-less url would produce a
-# row that can never match a live tab — a permanently invisible no-op), the same known-
-# instance check, and the same «never infinite» 30-day ceiling. A second door that
-# re-derived those rules is exactly how a ceiling gets quietly weakened on one side.
-async def list_exemptions(app, *, instance: str | None = None,
-                          include_expired: bool = False) -> dict:
-    """Active exemptions, optionally for ONE instance; ``include_expired`` also lists lapsed
-    rows (they are not deleted eagerly — the pass just ignores them — which is what makes
-    "it WAS protected until 14:20" answerable afterwards).
-
-    The ``instance`` filter is applied over the rows rather than in SQL: the reader is
-    shared with the HTTP endpoint and the table is small (one row per protected url), so
-    narrowing it here costs nothing and keeps ONE query shape."""
-    now = _now_ms()
-    items = await app.state.db.read(
-        lambda c: exemptions_api._list(c, now, include_expired)
-    )
-    if instance is not None:
-        items = [i for i in items if i["instance_id"] == instance]
-    return {"ok": True, "server_now": now, "exemptions": items}
-
-
-async def set_exemption(app, *, instance: str, url: str, ttl_s: int,
-                        reason: str | None = None) -> dict:
-    """Protect ``instance`` + ``url`` from the pass for ``ttl_s`` seconds (refreshes an
-    existing row — the table's PK is the pair, so a repeat call moves the deadline instead
-    of growing duplicates).
-
-    Gated by the stop like every other mutating verb (§12), and by the shared ceiling: a
-    ttl above 30 days is clamped, never honoured. There is deliberately no "forever"."""
-    await _ensure_not_paused(app)
-    try:
-        req = _req(app)
-        instance_id = await exemptions_api._validate_instance(req, instance)
-        target = exemptions_api._validate_url(url)
-        now = _now_ms()
-        until = exemptions_api.until_from_ttl_s(now, ttl_s)
-    except HTTPException as exc:
-        raise ToolError(*_tool_error_from_http(exc))
-    label = reason if isinstance(reason, str) and reason else "mcp"
-    await app.state.db.write(
-        lambda c: exemptions_api._upsert(c, instance_id, target, until, label)
-    )
-    return {
-        "ok": True,
-        "exemption": {
-            "instance_id": instance_id, "url": target,
-            "url_norm": normalize_url(target), "until": until,
-            "reason": label, "expired": False,
-        },
-    }
-
-
-async def clear_exemption(app, *, instance: str, url: str) -> dict:
-    """Lift an exemption. Idempotent: ``deleted: 0`` when it was already gone."""
-    await _ensure_not_paused(app)
-    try:
-        req = _req(app)
-        instance_id = await exemptions_api._validate_instance(req, instance)
-        target = exemptions_api._validate_url(url)
-    except HTTPException as exc:
-        raise ToolError(*_tool_error_from_http(exc))
-    deleted = await app.state.db.write(
-        lambda c: exemptions_api._delete(c, instance_id, target)
-    )
-    return {"ok": True, "deleted": deleted}
-
-
-async def _plan_open_lease(app, instance: str, url: str, ttl_s: int) -> tuple[str, str, int]:
-    """Validate ``open_tab``'s lease ARGUMENTS and return ``(instance_id, url, until)``.
-    Raises.
-
-    Called BEFORE the tab is opened. The rules are the shared ones — the same instance
-    check, the same url check and the same 30-day ceiling ``set_exemption`` applies — so
-    the identical arguments cannot be a refusal through one verb and a shrug through
-    another. The INSTANCE belongs in this list for the same reason the url does: an
-    exemption on an instance that does not exist is a permanently invisible no-op (the pass
-    matches on ``instance_id``), and this door writing a row the other door refuses is
-    exactly how two doors onto one table drift apart. The practical risk is small — a live
-    socket implies an active row — which is an argument for the check being cheap, not for
-    it being absent."""
-    try:
-        return (
-            await exemptions_api._validate_instance(_req(app), instance),
-            exemptions_api._validate_url(url),
-            exemptions_api.until_from_ttl_s(_now_ms(), ttl_s),
-        )
-    except HTTPException as exc:
-        raise ToolError(*_tool_error_from_http(exc))
-
-
-async def _write_open_lease(app, instance_id: str, url: str, until: int,
-                            tab_id: int | None = None) -> dict:
-    """Best-effort exemption WRITE for a tab ``open_tab`` just opened — the "owned by the
-    agent" lease. Every argument, ``instance_id`` included, was already validated by
-    :func:`_plan_open_lease` — which is what keeps this ``_upsert`` and the one inside
-    ``set_exemption`` two paths to ONE door, rather than two doors with different rules.
-
-    NEVER raises: the tab IS open by the time this runs, so turning a failed write into a
-    failed ``open_tab`` would report "nothing happened" about a tab that exists and invite
-    the agent to open a second one. The outcome is REPORTED instead, and an agent that
-    needs the protection can see it did not get it. What remains here is genuinely a
-    RUNTIME fault (a degraded DB, a disk full) — never a bad argument, which is refused
-    before the browser is touched at all.
-
-    With ``tab_id`` (open_tab), the per-tab row is written in the SAME transaction,
-    so a fault in either is the one reported ``lease_write_failed`` and never an exception
-    out of ``open_tab``; ``_carry_lease`` passes none and keeps the tab's existing row."""
-    def _write(c):
-        exemptions_api._upsert(c, instance_id, url, until, "mcp_lease")
-        if tab_id is not None:
-            upsert_tab_lease(c, instance_id, tab_id, _now_ms(), until)
-
-    try:
-        await app.state.db.write(_write)
-        return {"ok": True, "until": until, "reason": "mcp_lease"}
-    except Exception as exc:  # noqa: BLE001 - a lease fault must not mask an open tab
-        return {"ok": False, "error": "lease_write_failed", "message": str(exc)}
-
-
-async def _carry_lease(app, instance: str, tab_id: int, url: str) -> dict:
-    """``{"lease": ...}`` re-issuing the live lease ``open_tab`` took on this tab for the url
-    ``navigate_tab`` just sent it to, with the SAME deadline; ``{}`` when it holds none.
-
-    The pass matches a lease against the tab's LIVE url, so the agent's own navigation
-    dropped it as silently as a redirect does. The url already passed the extension's
-    http/https edge guard — the rule ``_validate_url`` applies — or the navigate failed."""
-    held = await app.state.db.read(lambda c: get_tab_lease(c, instance, tab_id))
-    if held is None or held["until"] <= _now_ms():
-        return {}
-    return {"lease": await _write_open_lease(app, instance, url, held["until"])}
+        await db.write(_drop)
+    return {"ok": True, "results": results}
 
 
 # --- page notes left with Tack (§16 item 26) ---------------------------------
 async def list_page_notes(app, *, include_done: bool = False,
                           url_contains: str | None = None) -> dict:
-    """Stored Tack exports, oldest first; open ones only unless ``include_done``. A plain
-    DB read, so the stop does not gate it (like ``list_exemptions``)."""
+    """Stored Tack exports, oldest first; open ones only unless ``include_done``."""
     notes = await app.state.db.read(
         lambda c: page_notes_db.list_page_notes(c, bool(include_done), url_contains)
     )
@@ -2747,61 +2066,9 @@ async def list_page_notes(app, *, include_done: bool = False,
 
 
 async def mark_page_notes_done(app, *, ids: list[int]) -> dict:
-    """Set ``done_at`` on the given notes; ``marked`` counts the ones that were still open.
-    A state write, so it is refused while the curator is stopped, like the exemption
-    writers (§12)."""
-    await _ensure_not_paused(app)
+    """Set ``done_at`` on the given notes; ``marked`` counts the ones that were still open."""
     now = _now_ms()
     marked = await app.state.db.write(
         lambda c: page_notes_db.mark_page_notes_done(c, list(ids), now)
     )
     return {"ok": True, "marked": marked}
-
-
-# --- pass + stop/start -------------------------------------------------------
-async def run_pass(app, *, dry_run: bool = False) -> dict:
-    """Trigger one curator pass (§7). Delegates to the runner, which itself honours the
-    stop at step 1 (and never mutes a dry_run — the plan is exactly why one stops)."""
-    app_state = app.state
-    return await runner.run_pass(
-        app_state.db, app_state.ext_registry, app_state.settings,
-        dry_run=bool(dry_run),
-        clock_guard=getattr(app_state, "curator_clock", None),
-    )
-
-
-async def pause(app, *, minutes: int | None = None) -> dict:
-    """Stop the curator INDEFINITELY: write ``curator_stopped_at`` + bump the fencing
-    epoch (fences an in-flight pass). Not itself a "mutating verb" the stop refuses.
-
-    The tool is named ``pause`` for API stability, but the stop has no duration: it
-    lasts until ``resume``. ``minutes`` is accepted for compatibility with older agent
-    configs and IGNORED — the same write-shape as ``POST /api/pause``, which likewise
-    ignores its body."""
-    del minutes  # accepted for compatibility, deliberately ignored (the stop is indefinite)
-    now = _now_ms()
-    stopped_at = await app.state.db.write(lambda c: pause_ops.stop(c, now=now))
-    return {"ok": True, "stopped_at": stopped_at}
-
-
-async def resume(app) -> dict:
-    """Start the curator (§7/§12): apply the TTL shift on the ACTUAL stop duration,
-    clear ``curator_stopped_at``, THEN run a pass immediately — the SAME
-    :func:`src.api.pause.resume_now` core ``DELETE /api/pause`` runs. §7 makes the
-    immediate pass part of what "start by hand" MEANS, on both doors.
-
-    Whether that pass CONFIRMS the over-threshold plan latch (``resume_pending``)
-    follows ``resume_now``'s two meanings of the one verb: a resume that lifts an
-    ACTUAL stop runs the NORMAL threshold gate — an over-threshold plan recomputed at
-    start time latches and is returned, never silently executed, because the stop
-    hid the plan from whoever pressed start. A resume with NO stop armed is the
-    informed confirm: it executes the plan recomputed at click time, so it doubles
-    as the agent's "yes, run the big plan" verb. With nothing armed at all the
-    confirm degrades to an ordinary pass inside the runner.
-
-    This BLOCKS for the whole pass — tens of seconds on a large fleet — because
-    ``DELETE /api/pause`` returns the pass RESULT too; change both doors together. A
-    client that times out loses nothing: the pass runs to completion under the lease and
-    its outcome is readable from ``passes`` / ``list_actions``."""
-    outcome = await pause_api.resume_now(app)
-    return {"ok": True, **outcome}

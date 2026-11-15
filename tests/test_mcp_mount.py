@@ -19,7 +19,6 @@ from starlette.testclient import TestClient
 from src.app import create_app
 
 ADMIN_TOKEN = "test-admin-token"
-METRICS_TOKEN = "test-metrics-token"  # a valid OTHER-service token — must NOT open /mcp.
 _ACCEPT = "application/json, text/event-stream"
 
 
@@ -27,12 +26,11 @@ def _settings(tmp_path, **over):
     """This file's settings, built on the ONE shared surface in ``tests/conftest.py``.
 
     Only what this file deliberately differs on is listed below; everything else is
-    inherited, so a missing attribute cannot surface as an AttributeError inside an
-    unrelated background curator pass (which a TestClient's real lifespan does start).
+    inherited, so a missing attribute cannot surface as an AttributeError deep inside the
+    app.
     """
     return make_settings(tmp_path, **{**{
             "cmd_timeout_ms": 1000,
-            "pass_interval_min": 5,
             "snapshot_timeout_ms": 200,
             "state_fresh_ms": 3000,
         }, **over})
@@ -88,47 +86,22 @@ def test_mcp_requires_bearer(tmp_path):
     with TestClient(app) as client:
         assert client.post("/mcp", json=_init_body(), headers=_headers(token=None)).status_code == 401
         assert client.post("/mcp", json=_init_body(), headers=_headers(token="wrong")).status_code == 401
-        # Only ADMIN_TOKEN opens /mcp; a valid METRICS_TOKEN must not.
-        assert client.post(
-            "/mcp", json=_init_body(), headers=_headers(token=METRICS_TOKEN)
-        ).status_code == 401
 
 
 def test_mcp_tools_list_exposes_every_phase11_tool(tmp_path):
     app = create_app(_settings(tmp_path))
+    # The whole verb set, exact: a tool whose signature the MCP SDK cannot serialize would
+    # still pass test_mcp_tools.py (it calls the handlers directly) and be invisible to every
+    # agent, and a removed verb that comes back reddens here too.
     expected = {
-        "list_instances", "list_tabs", "get_rules", "list_actions",
-        "upsert_rule", "delete_rule", "open_tab", "close_tab", "focus_tab",
-        "relocate_tab", "reset_singleton", "merge_windows", "execute_js",
-        "pause", "resume", "run_pass",
-        # The agent-facing observation verbs and the «не трогать» lease. Pinned HERE and
-        # not only in test_mcp_tools.py because that file calls the handlers directly: a
-        # tool whose signature the MCP SDK cannot serialize would still pass there and be
-        # invisible to every agent.
-        "get_text", "wait_for", "navigate_tab",
-        # download_file: fetch a url through the browser (chrome.downloads) in the instance's
-        # session and save it to the browser's download dir; the agent then moves the file.
-        "download_file",
-        # wake_tab (#68): un-discards a tab so the injecting verbs stop answering tab_discarded.
-        "wake_tab",
-        # The fixed-but-mutating write verb: a fixed body (no checkbox / audit) that is still
-        # pause-gated on the service side, like navigate_tab.
-        "set_input",
-        # click: the fixed-but-mutating click twin of set_input (no checkbox / audit, pause-gated).
-        "click",
-        "list_exemptions", "set_exemption", "clear_exemption",
-        # The long-running agent verbs (wave 19): the scroll scheduler and the Job-API pair.
-        "scroll_until", "start_js", "poll_job",
-        # The chrome.debugger foundation (wave 18): the first CDP verb.
-        "set_focus_emulation",
-        # The WebSocket-capture trio (wave 21): the first DATA-BEARING CDP verbs.
+        "list_instances", "list_tabs", "list_windows",
+        "open_tab", "navigate_tab", "download_file", "wake_tab", "close_tab", "focus_tab",
+        "move_tab", "merge_windows", "relocate_tab",
+        "execute_js", "execute_js_debugger", "get_text", "screenshot", "set_input", "click",
+        "wait_for", "scroll_until", "start_js", "poll_job", "set_focus_emulation",
         "start_ws_capture", "read_ws_frames", "stop_ws_capture",
-        # The capture's HTTP requests, viewport emulation and the performance trace.
         "list_network_requests", "get_network_request", "set_viewport",
         "start_trace", "stop_trace",
-        # screenshot: the picture twin of get_text (hybrid cheap/debugger capture).
-        "screenshot",
-        # Page notes left with Tack (§16 item 26): read them, close the applied ones.
         "list_page_notes", "mark_page_notes_done",
     }
     with TestClient(app) as client:
@@ -141,7 +114,7 @@ def test_mcp_tools_list_exposes_every_phase11_tool(tmp_path):
         assert r.status_code == 200
         data = _sse_json(r.text)
         names = {t["name"] for t in data["result"]["tools"]}
-        assert expected <= names
+        assert names == expected
 
 
 def test_mcp_initialize_hands_out_instructions_naming_real_tools(tmp_path):

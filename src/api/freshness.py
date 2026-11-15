@@ -1,23 +1,21 @@
-"""Out-of-pass snapshot freshness (§6) — ONE mechanism, every caller.
+"""Snapshot freshness (§6): "make this instance's mirror fresh, now".
 
-Restore (``/api/actions/:id/restore`` and pass undo), the rule preview (§8), the
-manual ``reset`` (§8/§10) and ``/api/state``'s background kick all need the same
-thing: "make this instance's mirror fresh, now". The channel matches snapshot ids
-EXACTLY (:func:`src.ext.channel._handle_snapshot`), so overwriting a pass's
-``pass-<uuid>`` in ``ConnState.pending_snapshot_id`` would drop the instance's answer
-to the PASS and silently exclude it from the pass.
+The MCP reads (``list_tabs`` / ``list_instances`` / ``list_windows``) call
+:func:`ensure_fresh` for every active instance before they answer. The channel matches
+snapshot ids EXACTLY (:func:`src.ext.channel._handle_snapshot`), so overwriting another
+request's id in ``ConnState.pending_snapshot_id`` would drop the instance's answer to
+that request.
 
 **The rule: never clobber a foreign ``pending_snapshot_id``.** A request is issued
-only when nothing is in flight. When something IS in flight — ``pass-<uuid>`` from
-the curator or ``req-<uuid>`` from another out-of-pass caller — we WAIT for its
+only when nothing is in flight. When something IS in flight — the ``req-N`` the channel
+sends right after a hello, or a ``req-<uuid>`` from a concurrent caller — we WAIT for its
 result instead: whoever asked is refreshing the same mirror, and ``snapshot_at`` is
 the shared "it landed" signal. A dropped / never-answered id self-clears when the
 next snapshot is applied (the channel sets it back to ``None``), so a wedged
 instance cannot block requests forever.
 
-Callers keep their OWN semantics for "it never became fresh": restore raises 409
-(never silently substitute ``main``), preview marks the instance «не учтён» and
-carries on, reset refuses. This module only reports ``(fresh, reason, conn_state)``.
+This module only reports ``(fresh, reason, conn_state)``; the caller decides what "it
+never became fresh" means for its answer.
 """
 
 from __future__ import annotations
@@ -45,14 +43,10 @@ ERROR = "error"
 _POLL_INTERVAL_S = 0.05
 
 # How many ``SNAPSHOT_TIMEOUT_MS`` a foreign request must outlive before its slot may be
-# reclaimed. NOT 1×, and the margin is load-bearing: a pass stamps ``pending_sent_at``
-# per instance INSIDE ``runner._request_all_snapshots``' send loop, but only starts its
-# ``runner._await_ready`` deadline AFTER that loop finishes. So the pass keeps waiting on
-# the FIRST instance until ``sent_at + timeout + (time to send to all the others)`` —
-# a small but unbounded skew, which makes a 1× test able to fire while the pass still
-# considers itself waiting, i.e. exactly the ejection this module exists to prevent. 2×
-# puts the reclaim a whole snapshot timeout past any plausible send fan-out while still
-# bounding the "one unanswered request wedges the instance" failure it exists to break.
+# reclaimed. Its sender stamps ``pending_sent_at`` before its own wait starts, so at 1× the
+# reclaim could fire while that sender still considers itself waiting. 2× puts the reclaim
+# a whole snapshot timeout past that skew while still bounding the "one unanswered request
+# wedges the instance" failure it exists to break.
 _RECLAIM_AFTER_TIMEOUTS = 2
 
 
@@ -61,7 +55,7 @@ def _now_ms() -> int:
 
 
 def new_snapshot_request_id() -> str:
-    """``req-<uuid>`` — the out-of-pass snapshot request id (the pass uses ``pass-…``)."""
+    """``req-<uuid>`` — the snapshot request id this module sends."""
     return f"req-{uuid.uuid4()}"
 
 
@@ -74,7 +68,7 @@ def read_instance_freshness(conn: sqlite3.Connection, instance_id: str):
 
 
 async def is_fresh(db, instance_id: str, conn_state, settings) -> bool:
-    """§6 out-of-pass freshness: connected, SAME session as the live socket, and a
+    """§6 freshness: connected, SAME session as the live socket, and a
     ``snapshot_at`` younger than ``STATE_FRESH_MS``."""
     row = await db.read(lambda c: read_instance_freshness(c, instance_id))
     if row is None:
@@ -133,7 +127,7 @@ def _remaining_s(pending_sent_at, timeout_ms: int) -> float:
 
 
 async def ensure_fresh(registry, db, instance_id: str, settings, *, budget_ms: int | None = None):
-    """Make ``instance_id``'s mirror fresh, without ejecting it from a running pass.
+    """Make ``instance_id``'s mirror fresh, without clobbering another request's id.
 
     Returns ``(fresh: bool, reason: str, conn_state | None)`` where ``reason`` is
     :data:`FRESH`, :data:`DISCONNECTED` (no live socket, or the socket was superseded
@@ -143,23 +137,20 @@ async def ensure_fresh(registry, db, instance_id: str, settings, *, budget_ms: i
 
     1. **A foreign request is already in flight** → wait out ITS remaining lifetime
        instead of issuing a competing one. Its answer refreshes the same mirror, and
-       ``snapshot_at`` is the shared signal; overwriting the id would eject the
-       instance from a pass (module docstring).
+       ``snapshot_at`` is the shared signal; overwriting the id would drop the
+       instance's answer to that request (module docstring).
     2. **Nothing in flight, or the foreign request is ABANDONED** → send ours and wait a
        full window. "Abandoned" means older than ``_RECLAIM_AFTER_TIMEOUTS ×
        SNAPSHOT_TIMEOUT_MS``, by which point whoever sent it has certainly stopped
        waiting, so reclaiming the slot ejects nobody — and without this an extension
-       that never answers ONE request would wedge every later restore / preview / reset
-       until it reconnected.
+       that never answers ONE request would wedge every later read until it reconnected.
 
     The claim is made synchronously right after the check (``request_snapshot`` assigns
     before its first ``await``), so two concurrent callers cannot both claim the slot.
 
     ``budget_ms`` caps the TOTAL wait across both rounds. Without it the worst case is
-    ``(_RECLAIM_AFTER_TIMEOUTS + 1) × SNAPSHOT_TIMEOUT_MS`` — 30 s at the defaults — which
-    is right for restore (it owes the human an honest refusal, and a wrong answer is
-    worse than a slow one) and wrong for preview, which §8 explicitly allows to give up
-    early and mark an instance «не учтён». Callers that can degrade should pass a budget.
+    ``(_RECLAIM_AFTER_TIMEOUTS + 1) × SNAPSHOT_TIMEOUT_MS`` — 30 s at the defaults. A
+    caller that can answer with a stale mirror marked ``fresh: false`` passes a budget.
     """
     conn_state = registry.get(instance_id)
     if conn_state is None:

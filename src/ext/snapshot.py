@@ -8,13 +8,13 @@ removes one of them reddens a direct call:
 * **session-change clear** — a ``tab_id`` is only meaningful inside a session
   (§5); a changed ``sessionId`` means the browser restarted, so all tabs of this
   instance are dropped before the new snapshot is applied.
-* **UPSERT, never bare INSERT** — a snapshot may land AFTER a future phase-A
-  ``open_tab`` already inserted the copy row; a bare INSERT would hit the PK and
-  abort the whole transaction (§6).
+* **UPSERT, never bare INSERT** — a snapshot may land AFTER ``relocate_tab`` already
+  inserted its copy's row; a bare INSERT would hit the PK and abort the whole
+  transaction (§6).
 * **`sent_at`-bounded delete** — only tabs last written at or before the request's
-  server send-time are eligible for deletion; a fresher row (a phase-A copy
-  inserted after ``sent_at``) is protected, otherwise the next pass opens a second
-  copy and `main` grows unbounded (§6).
+  server send-time are eligible for deletion; a fresher row (a relocation copy
+  inserted after ``sent_at``) is protected, otherwise a tab that exists would vanish
+  from the mirror until the next snapshot (§6).
 """
 
 from __future__ import annotations
@@ -29,7 +29,7 @@ from src.ext.protocol import tab_info_to_row
 # one writer honours is not an invariant. The hello check was justified by "the mirror
 # compares the value verbatim, so it must never be truncated or coerced" — which is a
 # statement about the COLUMN, not about one frame type, and snapshots overwrite that column
-# on every pass. Duplicated as a literal rather than imported: channel.py imports this
+# on every refresh. Duplicated as a literal rather than imported: channel.py imports this
 # module, so reaching back for the constant would close an import cycle.
 _MAX_SESSION_ID = 200
 
@@ -102,7 +102,7 @@ def apply_snapshot(
     # cannot answer REJECT_PROTOCOL — it runs inside the write transaction, where the only
     # tool is to skip the bad value (exactly what the tab/window loops below do, and for
     # the same reason: a raised sqlite3.InterfaceError would abort the WHOLE snapshot and
-    # drop a live instance out of curation until it reconnects).
+    # leave a live instance's mirror unrefreshed until it reconnects).
     #
     # An unusable sessionId is NOT read as "session changed" — that would wipe every tab of
     # the instance on a malformed frame. It carries no information, so the stored session
@@ -128,8 +128,8 @@ def apply_snapshot(
         tab_id = tab.get("tabId")
         # tab_id is INTEGER NOT NULL; a tab with a missing/non-int id cannot be
         # stored, and letting it hit the constraint would abort the WHOLE
-        # transaction and drop an authenticated instance out of curation until it
-        # reconnects. Skip it instead (bool is not a valid id either).
+        # transaction and leave an authenticated instance's mirror unrefreshed until
+        # it reconnects. Skip it instead (bool is not a valid id either).
         if not isinstance(tab_id, int) or isinstance(tab_id, bool):
             continue
         conn.execute(_UPSERT_TAB, tab_info_to_row(instance_id, tab, now))
@@ -138,7 +138,7 @@ def apply_snapshot(
     # --- replace the window list --------------------------------------------
     # window_id/type are NOT NULL; a malformed (non-int id, missing type) or
     # DUPLICATE window must not hit the constraint / PK and abort the whole
-    # snapshot transaction (which would drop the instance out of curation) — skip it.
+    # snapshot transaction (which would leave the instance's mirror unrefreshed) — skip it.
     conn.execute("DELETE FROM windows WHERE instance_id = ?", (instance_id,))
     seen_windows: set[int] = set()
     for win in snapshot.get("windows") or []:
@@ -158,9 +158,9 @@ def apply_snapshot(
         )
 
     # --- instance-level update ----------------------------------------------
-    # snapshot_at is the request's server send-time (sent_at), NOT `now`: the
-    # pass keys its readiness off the id it sent, and a user Cmd+T snapshot must
-    # not masquerade as a fresher pass state (§6).
+    # snapshot_at is the request's server send-time (sent_at), NOT `now`: freshness is
+    # keyed off the id the service sent, and a user Cmd+T snapshot must not masquerade
+    # as a fresher state (§6).
     conn.execute(
         "UPDATE instances SET focused_window_id = ?, session_id = ?, "
         "snapshot_at = ?, last_seen_at = ? WHERE id = ?",

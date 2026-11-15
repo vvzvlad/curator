@@ -7,9 +7,8 @@ those frames are tested in ``tests/test_ext_channel.py`` and the SQL that writes
 Covered here:
 
 * (6)  every /admin endpoint rejects an INSTANCE secret with 401; ADMIN_TOKEN → 200.
-* (9)  revoking MAIN without a matching replacement → 409; with ``replacement==MAIN`` →
-       200 — and the id it frees can be taken again (the restore path, asserted at the
-       query layer since no operator action performs it).
+* (9)  revoking an instance → 200 — and the id it frees can be taken again (the restore
+       path, asserted at the query layer since no operator action performs it).
 * the enrollment window: arm → read (with the live code) → close, each audited.
 * degraded gating: mutating verbs 503, reads still available.
 * the instances list: all statuses, and a revoked row never reads as connected.
@@ -133,34 +132,6 @@ def test_list_instances_reports_revoked_as_not_connected(tmp_path):
         assert row["status"] == "revoked" and row["connected"] is False
 
 
-def test_list_instances_names_the_configured_main(tmp_path):
-    """The list says WHICH id is MAIN, and says it even when that id has no row.
-
-    MAIN is service configuration (``MAIN_INSTANCE_ID``), not a column: nothing in a row
-    distinguishes it, so a client reading this endpoint could not mark the MAIN row nor warn
-    about a MAIN revoke BEFORE sending it. Reddens if the key is dropped from the body, or if it is derived from the
-    rows (the second half below: a configured MAIN that has not enrolled yet — the state
-    every fresh deployment starts in — still has to be named).
-    """
-    app = create_app_for(tmp_path, main_instance_id="chief")
-    db_path = str(tmp_path / "curator.db")
-    with TestClient(app) as client:
-        _seed_instance(db_path, "chief", status="active", secret_hash="s-chief")
-        _seed_instance(db_path, "work", status="active", secret_hash="s-work")
-        body = client.get("/admin/instances", headers=admin_headers()).json()
-        assert body["main_instance_id"] == "chief"
-        assert {i["id"] for i in body["instances"]} == {"chief", "work"}
-
-    # …and with no row for it at all, the configuration is still reported.
-    empty = tmp_path / "empty"
-    empty.mkdir()
-    app2 = create_app_for(empty, main_instance_id="chief")
-    with TestClient(app2) as client:
-        body = client.get("/admin/instances", headers=admin_headers()).json()
-        assert body["instances"] == []
-        assert body["main_instance_id"] == "chief"
-
-
 def test_window_read_reports_the_configured_length(tmp_path):
     """A CLOSED window still reports how long the next one will last.
 
@@ -197,31 +168,21 @@ def test_list_instances_shows_all_statuses_and_no_title(tmp_path):
             assert "title" not in row
 
 
-# --- (9) revoke MAIN round-trip + the restore path ---------------------------
-def test_revoke_main_409_without_replacement_then_the_id_can_be_retaken(tmp_path):
-    """Revoking MAIN without ``replacement==MAIN`` → 409; WITH it → 200.
+# --- (9) revoke round-trip + the restore path ---------------------------------
+def test_revoke_then_the_id_can_be_retaken(tmp_path):
+    """Revoking an instance → 200 and ``status='revoked'``.
 
     Then the RESTORE: the freed id is taken again by an enrolment, which is the only way
-    back for a revoked MAIN (migration 2 leaves every pre-enrolment row revoked). That
+    back for a revoked instance (migration 2 leaves every pre-enrolment row revoked). That
     half is asserted at the query layer because no operator action performs it — the
-    browser re-enrols itself through /ext. Reddens if ``RevokeMainRefused`` stops
-    mapping to 409, or if ``enroll_instance``'s reactivation (``WHERE status!='active'``)
-    breaks — the revoked MAIN could then never come back.
+    browser re-enrols itself through /ext. Reddens if ``enroll_instance``'s reactivation
+    (``WHERE status!='active'``) breaks — the revoked id could then never come back.
     """
-    app = create_app_for(tmp_path, main_instance_id="main")
+    app = create_app_for(tmp_path)
     db_path = str(tmp_path / "curator.db")
     with TestClient(app) as client:
         _seed_instance(db_path, "main", status="active", secret_hash="main-old")
-        # Without replacement → 409.
-        assert client.post("/admin/instances/main/revoke", headers=admin_headers(),
-                           json={}).status_code == 409
-        # Wrong replacement → 409.
-        assert client.post("/admin/instances/main/revoke", headers=admin_headers(),
-                           json={"replacement": "other"}).status_code == 409
-        assert _q(db_path, "SELECT status FROM instances WHERE id='main'") == [("active",)]
-        # replacement == MAIN → 200, status revoked.
-        ok = client.post("/admin/instances/main/revoke", headers=admin_headers(),
-                         json={"replacement": "main"})
+        ok = client.post("/admin/instances/main/revoke", headers=admin_headers(), json={})
         assert ok.status_code == 200 and ok.json() == {"instance_id": "main", "status": "revoked"}
         assert _q(db_path, "SELECT status FROM instances WHERE id='main'") == [("revoked",)]
 
@@ -328,4 +289,4 @@ def test_writes_503_in_degraded_reads_ok(tmp_path):
 # --- app factory helper ------------------------------------------------------
 def create_app_for(tmp_path, **over):
     from src.app import create_app
-    return create_app(make_settings(tmp_path, pass_interval_min=100_000, **over))
+    return create_app(make_settings(tmp_path, **over))

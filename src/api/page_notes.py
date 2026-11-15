@@ -10,9 +10,8 @@ Tack to put into the note.
 Both callers are the extension's service worker with its instance secret, so an
 ADMIN_TOKEN caller gets 403: a note is filed under the instance that sent it
 (``page_notes.instance_id`` is NOT NULL), and an admin caller has no instance.
-``/api/page_notes`` also carries the ``/api/*`` write guards (degraded schema, stop gate),
-the same set as ``/api/quick_links/ops``. ``/api/transcribe`` writes nothing and touches
-no browser, so the instance auth is its only guard.
+``/api/page_notes`` also refuses a write against a degraded schema. ``/api/transcribe``
+writes nothing and touches no browser, so the instance auth is its only guard.
 """
 
 from __future__ import annotations
@@ -28,9 +27,8 @@ from starlette.responses import JSONResponse
 
 from src.api.guards import (
     Caller,
-    read_force_body,
+    read_json_body,
     require_api_caller,
-    require_not_paused,
     require_operational,
 )
 from src.db import page_notes as notes_db
@@ -69,11 +67,10 @@ async def create_page_note(request: Request) -> JSONResponse:
     """Store one Tack export ``{url, title, md, count}`` -> ``201 {id}``."""
     caller = await _instance_caller(request)
     require_operational(request)
-    await require_not_paused(request)
 
-    # read_force_body: malformed JSON or a non-object is 400, an absent body is {} and
+    # read_json_body: malformed JSON or a non-object is 400, an absent body is {} and
     # fails the field checks below with the same status.
-    body = await read_force_body(request)
+    body = await read_json_body(request)
     url, title, md, count = (body.get(k) for k in ("url", "title", "md", "count"))
     if not isinstance(url, str) or not url:
         raise _bad("url must be a non-empty string")
@@ -96,8 +93,7 @@ async def create_page_note(request: Request) -> JSONResponse:
 
 # --- POST /api/transcribe ----------------------------------------------------
 def _upstream_error(message: str) -> HTTPException:
-    # A dict detail renders as a JSON body (src.app._http_exception): the same
-    # {ok, error, message} 502 that /api/focus answers when the browser fails.
+    # A dict detail renders as a JSON body (src.app._http_exception): {ok, error, message}.
     return HTTPException(
         status_code=502,
         detail={"ok": False, "error": "transcribe_failed", "message": message},
@@ -142,7 +138,7 @@ async def transcribe(request: Request) -> JSONResponse:
     """Transcribe ``{audio: <base64>, mime}`` -> ``200 {text}``."""
     await _instance_caller(request)
 
-    body = await read_force_body(request)
+    body = await read_json_body(request)
     audio, mime = body.get("audio"), body.get("mime")
     media_type = mime.split(";", 1)[0].strip().lower() if isinstance(mime, str) else ""
     match = _MEDIA_TYPE.match(media_type)

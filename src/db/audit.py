@@ -4,9 +4,8 @@
 written BEFORE an ``execute_js`` command is sent — a disabled, rejected or
 timed-out call must be recorded too — and its ``outcome`` is updated once known.
 The code is stored in full, never truncated (a truncated payload is
-unreconstructable). This table has its OWN, longer retention (see
-``src/db/retention.py``): sweeping it with routine ``dedupe_close`` noise would
-destroy the only evidence of code execution.
+unreconstructable). This table has its own long retention horizon (see
+``src/db/retention.py``).
 
 Every function runs inside one ``Database.write`` transaction (no ``await``).
 """

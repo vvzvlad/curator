@@ -470,8 +470,8 @@ def chromium_unpacked_extension_id(load_path: str | Path) -> str:
     no ``Extensions/<id>`` dir anywhere — which is exactly the curator extension, and
     exactly what must never be copied.
 
-    Verified against the real deployment: ``/Users/vvzvlad/Data/Projects/arcextension/dist``
-    hashes to ``enhmndaehfanaeinicoffekhbepjhkmf``, the id the owner's browsers show.
+    Verified against the real deployment: ``/Users/vvzvlad/Data/Projects/curator/dist``
+    hashes to ``kjmdlcljlpcgadplebpjbbckbacknbpl``, the id the owner's browsers show.
 
     (Store-installed extensions are unaffected: their manifests carry a ``key`` and
     Chromium hashes that instead, which is why they keep their real id in an instance.)

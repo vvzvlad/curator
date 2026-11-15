@@ -1,10 +1,8 @@
 """MCP tool handlers (§11), unit-tested directly against the reused logic.
 
 Covers each tool's handler plus the guards the reviewer mutation-checks:
-* confirm_impact on an MCP rule write,
 * execute_js audited (initiator='mcp' + the MCP session as auth_ctx),
-* relocate_tab writing a live ``relocate`` row (initiator='mcp'),
-* a stopped system refusing a mutating verb (and no command leaving the socket).
+* relocate_tab opening the copy, checking it and closing the source under its guards.
 """
 
 import asyncio
@@ -16,15 +14,10 @@ from types import SimpleNamespace
 
 import pytest
 
-from src.api import exemptions as exemptions_api
-from src.curator import lease
-from src.curator import pause as pause_ops
 from src.db import state as state_read
 from src.db import page_notes as page_notes_db
 from src.db.access import Database
 from src.db.audit import insert_js_audit  # noqa: F401  (schema presence)
-from src.db.settings_store import get_setting, set_setting
-from src.db.tab_leases import get_tab_lease
 from src.ext import protocol
 from src.ext.commands import CommandError, resolve_response
 from src.ext.registry import ConnState, Registry
@@ -50,12 +43,12 @@ def _settings(**over):
     """This file's settings, from the shared surface in ``tests/conftest.py``.
 
     No ``tmp_path``: nothing here builds an app — these tests call the functions
-    directly and open their own ``Database`` — so the factory leaves ``db_path`` /
-    ``backup_dir`` off entirely rather than inventing one.
+    directly and open their own ``Database`` — so the factory leaves ``db_path`` off
+    entirely rather than inventing one.
     """
     return make_settings(**{**{"cmd_timeout_ms": 1000, "snapshot_timeout_ms": 200, "state_fresh_ms": 3000}, **over})
 async def _make_db(tmp_path):
-    db = Database(str(tmp_path / "curator.db"), str(tmp_path / "backups"))
+    db = Database(str(tmp_path / "curator.db"))
     await db.open()
     assert not db.degraded
     return db
@@ -160,12 +153,11 @@ async def _insert_window(db, iid, window_id, *, wtype="normal", state="normal"):
 
 
 # --- reads -------------------------------------------------------------------
-async def test_list_instances_returns_freshness_envelope_and_stopped_at(tmp_path):
+async def test_list_instances_returns_freshness_envelope(tmp_path):
     db = await _make_db(tmp_path)
     await _insert_instance(db, "main", snapshot_at=1234, connected=0)
     app = _app(db)
     out = await tools.list_instances(app)
-    assert out["stopped_at"] is None
     # `instances` is now a per-instance freshness envelope keyed by id (§6/§11), not a
     # list of mirror rows. No live socket for "main" => ensure_fresh reports disconnected.
     main = out["instances"]["main"]
@@ -181,12 +173,6 @@ async def test_list_instances_returns_freshness_envelope_and_stopped_at(tmp_path
                     "reject_reason": None, "reject_at": None,
                     "allow_execute_js": False,
                     "ext_version": None}
-
-    # A stopped curator surfaces stopped_at so an agent does not read the stop as a break.
-    now = tools._now_ms()
-    await db.write(lambda c: pause_ops.stop(c, now=now))
-    out2 = await tools.list_instances(app)
-    assert out2["stopped_at"] == now
 
 
 async def test_list_tabs_returns_tabs_and_per_instance_freshness(tmp_path):
@@ -348,106 +334,6 @@ async def test_list_tabs_reader_error_maps_to_error_and_isolates_siblings(tmp_pa
     assert inst["main"]["reason"] == "fresh" and inst["main"]["fresh"] is True
 
 
-async def test_list_instances_exposes_pending_plan(tmp_path):
-    # list_instances carries the resume/pending-plan shape the startpage's StateResponse
-    # sees (verbatim _parse_pending_plan of the same latch), not only resume_pending.
-    db = await _make_db(tmp_path)
-    app = _app(db)
-    assert (await tools.list_instances(app))["pending_plan"] is None
-
-    raw = '{"since": 7, "plan": {"relocations": 2, "closures": 3, "deferred": {}}}'
-    await db.write(lambda c: set_setting(c, pause_ops.RESUME_PENDING_KEY, raw))
-    out = await tools.list_instances(app)
-    assert out["pending_plan"] == state_read._parse_pending_plan(raw)
-    assert out["pending_plan"]["plan"]["closures"] == 3
-    assert out["resume_pending"] is True
-
-
-async def test_get_rules_and_list_actions(tmp_path):
-    db = await _make_db(tmp_path)
-    from src.rules import access as ra
-    await db.write(lambda c: ra.insert_rule(c, pattern="x.com", instance_id="main", created_at=1))
-    rules = await tools.get_rules(_app(db))
-    assert rules["rules"][0]["pattern"] == "x.com"
-
-    from src.db.actions import insert_action
-    await db.write(lambda c: insert_action(c, ts=10, kind="dedupe_close", status="done",
-                                           initiator="curator", instance_from="main", url="https://a"))
-    acts = await tools.list_actions(_app(db), kind="dedupe_close")
-    assert acts["total"] == 1 and acts["items"][0]["kind"] == "dedupe_close"
-    # A non-matching filter returns nothing.
-    assert (await tools.list_actions(_app(db), kind="reset"))["total"] == 0
-
-
-# --- rule writes: confirm_impact gate (§8/§11) -------------------------------
-async def test_upsert_rule_requires_confirm_then_writes(tmp_path):
-    db = await _make_db(tmp_path)
-    app = _app(db)
-    from src.rules import access as ra
-
-    # Creating the FIRST rule crosses the empty boundary => momentous => gated.
-    res = await tools.upsert_rule(app, rule={"pattern": "x.com", "instance_id": "main"})
-    assert res["ok"] is False and res["requires_confirm"] is True
-    assert (await db.read(ra.list_rules)) == []  # nothing written without confirm
-
-    ok = await tools.upsert_rule(
-        app, rule={"pattern": "x.com", "instance_id": "main"}, confirm_impact=True
-    )
-    assert ok["ok"] is True
-    rows = await db.read(ra.list_rules)
-    assert len(rows) == 1 and rows[0]["pattern"] == "x.com"
-
-
-async def test_delete_rule_always_gated(tmp_path):
-    db = await _make_db(tmp_path)
-    app = _app(db)
-    from src.rules import access as ra
-    rid = await db.write(lambda c: ra.insert_rule(c, pattern="x.com", instance_id="main", created_at=1))
-
-    res = await tools.delete_rule(app, rule_id=rid)
-    assert res["ok"] is False and res["requires_confirm"] is True
-    assert len(await db.read(ra.list_rules)) == 1  # still there
-
-    ok = await tools.delete_rule(app, rule_id=rid, confirm_impact=True)
-    assert ok["ok"] is True
-    assert await db.read(ra.list_rules) == []
-
-
-async def test_reset_singleton_navigates_and_journals_like_http(tmp_path):
-    # MCP parity (§11): reset_singleton runs the SAME core as POST /api/rules/:id/reset
-    # — a real navigate_tab plus an actions(kind='reset') row — and the ONLY difference
-    # is initiator='mcp'. Reddens if the tool goes back to reporting an "intent".
-    db = await _make_db(tmp_path)
-    from src.rules import access as ra
-    now = tools._now_ms()
-    await _insert_instance(db, "main", session_id="sess-1", snapshot_at=now, connected=1)
-    await _insert_tab(db, "main", 5, url="https://x.com/dash", last_active_at=now)
-    rid = await db.write(lambda c: ra.insert_rule(
-        c, pattern="x.com", instance_id="main", singleton=True,
-        canonical_url="https://x.com/home", created_at=1))
-    reg = Registry()
-    cs, ws = _put_conn(reg, "main", session_id="sess-1")
-    app = _app(db, reg)
-
-    out, frame = await _run_with_response(
-        lambda: tools.reset_singleton(app, rule_id=rid), cs, ws, {},
-    )
-    assert out["ok"] is True and out["reset"] is True and out["tab_id"] == 5
-    assert frame["command"] == protocol.CMD_NAVIGATE_TAB
-    assert frame["params"] == {"tabId": 5, "url": "https://x.com/home"}
-    row = await db.read(lambda c: c.execute(
-        "SELECT kind, status, initiator, instance_from, tab_id, url FROM actions"
-    ).fetchone())
-    assert row == ("reset", "done", "mcp", "main", 5, "https://x.com/home")
-
-
-async def test_reset_singleton_missing_rule_is_a_tool_error(tmp_path):
-    db = await _make_db(tmp_path)
-    with pytest.raises(tools.ToolError) as ei:
-        await tools.reset_singleton(_app(db), rule_id=999)
-    assert ei.value.code == "not_found"
-
-
 # --- commands: initiator='mcp' ----------------------------------------------
 async def test_open_tab_sends_command(tmp_path):
     db = await _make_db(tmp_path)
@@ -525,7 +411,7 @@ async def test_close_and_focus_send_commands(tmp_path):
 
 
 # --- set_focus_emulation (§12, wave 18 — the chrome.debugger foundation) ------
-async def test_set_focus_emulation_sends_enabled_and_disable_runs_while_paused(tmp_path):
+async def test_set_focus_emulation_sends_enabled_on_and_off(tmp_path):
     db = await _make_db(tmp_path)
     reg = Registry()
     cs, ws = _put_conn(reg, "main")
@@ -540,14 +426,6 @@ async def test_set_focus_emulation_sends_enabled_and_disable_runs_while_paused(t
     assert f_on["params"] == {"tabId": 9, "enabled": True}
     assert out_on == {"ok": True, "enabled": True}
 
-    # Under a stop the enable is refused before the socket; the disable is teardown and runs,
-    # so the stop can always drop focus emulation's hold on the debugger session.
-    await db.write(lambda c: pause_ops.stop(c, now=tools._now_ms()))
-    sent = len(ws.sent)
-    with pytest.raises(tools.ToolError) as ei:
-        await tools.set_focus_emulation(app, instance="main", tab_id=9, enabled=True)
-    assert ei.value.code == "stopped"
-    assert len(ws.sent) == sent
     out_off, f_off = await _run_with_response(
         lambda: tools.set_focus_emulation(app, instance="main", tab_id=9, enabled=False),
         cs, ws, {"enabled": False},
@@ -633,72 +511,16 @@ async def test_stop_ws_capture_sends_command_and_returns_ok(tmp_path):
     assert out == {"ok": True}
 
 
-async def test_start_ws_capture_refused_while_paused_sends_nothing(tmp_path):
-    # start drives the browser (attach), so the stop gate refuses it and nothing reaches the
-    # socket — same discipline as set_focus_emulation / start_js.
-    db = await _make_db(tmp_path)
-    reg = Registry()
-    cs, ws = _put_conn(reg, "main")
-    app = _app(db, reg)
-    await db.write(lambda c: pause_ops.stop(c, now=tools._now_ms()))
-    with pytest.raises(tools.ToolError) as ei:
-        await tools.start_ws_capture(app, instance="main", tab_id=7)
-    assert ei.value.code == "stopped"
-    assert ws.sent == []
-
-
-async def test_read_ws_frames_allowed_while_paused_still_drains(tmp_path):
-    # A passive drain of the in-memory buffer must stay available under a stop, so an ALREADY-
-    # captured conversation is not lost to ring eviction while the capture is still open. UNLIKE
-    # start_ws_capture (browser-driving) read is NOT behind the stop gate — it never reaches the
-    # browser. Without that, a paused curator would silently lose captured frames it could not drain.
-    db = await _make_db(tmp_path)
-    reg = Registry()
-    cs, ws = _put_conn(reg, "main")
-    app = _app(db, reg)
-    await db.write(lambda c: pause_ops.stop(c, now=tools._now_ms()))
-    frames = [{"dir": "recv", "opcode": 1, "ts": 1.0, "text": "hi"}]
-    out, f = await _run_with_response(
-        lambda: tools.read_ws_frames(app, instance="main", tab_id=7, max_bytes=1000),
-        cs, ws,
-        {"frames": frames, "dropped": 0, "url": "wss://chat/socket", "remaining": 0},
-    )
-    # It reached the round trip (was NOT refused with "stopped") and drained the buffer.
-    assert f["command"] == protocol.CMD_READ_WS_FRAMES
-    assert out == {"ok": True, "frames": frames, "dropped": 0,
-                   "url": "wss://chat/socket", "remaining": 0}
-
-
-async def test_stop_ws_capture_runs_even_while_paused(tmp_path):
-    # Teardown must always be able to run: stop is NOT behind the stop gate, so a paused curator
-    # can still end the «идёт отладка» exposure. (start IS gated; read and stop are not.)
-    db = await _make_db(tmp_path)
-    reg = Registry()
-    cs, ws = _put_conn(reg, "main")
-    app = _app(db, reg)
-    await db.write(lambda c: pause_ops.stop(c, now=tools._now_ms()))
-    out, f = await _run_with_response(
-        lambda: tools.stop_ws_capture(app, instance="main", tab_id=7),
-        cs, ws, {"ok": True},
-    )
-    assert f["command"] == protocol.CMD_STOP_WS_CAPTURE
-    assert out == {"ok": True}
-
-
 # --- the capture's HTTP requests, viewport, performance trace (§12) ----------
-async def _paused_app(tmp_path):
+async def _live_app(tmp_path):
     db = await _make_db(tmp_path)
     reg = Registry()
     cs, ws = _put_conn(reg, "main")
-    app = _app(db, reg)
-    await db.write(lambda c: pause_ops.stop(c, now=tools._now_ms()))
-    return app, cs, ws
+    return _app(db, reg), cs, ws
 
 
-async def test_list_network_requests_forwards_the_filter_and_runs_while_paused(tmp_path):
-    # A non-draining read of the in-memory buffer never reaches the page: like read_ws_frames it
-    # stays available under a stop.
-    app, cs, ws = await _paused_app(tmp_path)
+async def test_list_network_requests_forwards_the_filter(tmp_path):
+    app, cs, ws = await _live_app(tmp_path)
     rows = [{"id": "r1", "method": "GET", "url": "https://x/a", "type": "Fetch", "status": 200,
              "mime": "text/html", "size": 3, "failed": None, "ts": 1.0}]
     out, f = await _run_with_response(
@@ -713,7 +535,7 @@ async def test_list_network_requests_forwards_the_filter_and_runs_while_paused(t
     assert ei.value.code == "invalid_args"
 
 
-async def test_get_network_request_renames_to_snake_case_and_is_refused_while_paused(tmp_path):
+async def test_get_network_request_renames_to_snake_case(tmp_path):
     db = await _make_db(tmp_path)
     reg = Registry()
     cs, ws = _put_conn(reg, "main")
@@ -743,15 +565,9 @@ async def test_get_network_request_renames_to_snake_case_and_is_refused_while_pa
         cs, ws, {"request": raw, "body": None, "reason": "No resource"},
     )
     assert gone["body"] is None and gone["reason"] == "No resource"
-    await db.write(lambda c: pause_ops.stop(c, now=tools._now_ms()))
-    sent = len(ws.sent)
-    with pytest.raises(tools.ToolError) as ei:
-        await tools.get_network_request(app, instance="main", tab_id=7, request_id="r1")
-    assert ei.value.code == "stopped"
-    assert len(ws.sent) == sent
 
 
-async def test_set_viewport_set_is_pause_gated_and_clear_is_not(tmp_path):
+async def test_set_viewport_sets_and_clears(tmp_path):
     db = await _make_db(tmp_path)
     reg = Registry()
     cs, ws = _put_conn(reg, "main")
@@ -766,13 +582,7 @@ async def test_set_viewport_set_is_pause_gated_and_clear_is_not(tmp_path):
                            "mobile": True}
     assert out == {"ok": True, "width": 390, "height": 844, "device_scale_factor": 3,
                    "mobile": True}
-    await db.write(lambda c: pause_ops.stop(c, now=tools._now_ms()))
-    sent = len(ws.sent)
-    with pytest.raises(tools.ToolError) as ei:
-        await tools.set_viewport(app, instance="main", tab_id=7, width=390)
-    assert ei.value.code == "stopped"
-    assert len(ws.sent) == sent
-    # Neither dimension = teardown: it still runs under the stop, with no metrics in the frame.
+    # Neither dimension = teardown, with no metrics in the frame.
     cleared, f = await _run_with_response(
         lambda: tools.set_viewport(app, instance="main", tab_id=7), cs, ws, {"cleared": True},
     )
@@ -780,7 +590,7 @@ async def test_set_viewport_set_is_pause_gated_and_clear_is_not(tmp_path):
     assert cleared == {"ok": True, "cleared": True}
 
 
-async def test_start_trace_sends_the_audit_marker_and_is_refused_while_paused(tmp_path):
+async def test_start_trace_sends_the_audit_marker(tmp_path):
     db = await _make_db(tmp_path)
     reg = Registry()
     cs, ws = _put_conn(reg, "main")
@@ -791,16 +601,10 @@ async def test_start_trace_sends_the_audit_marker_and_is_refused_while_paused(tm
     assert f["command"] == protocol.CMD_START_TRACE
     assert f["params"] == {"tabId": 7, "code": "[trace:start]"}
     assert out == {"ok": True}
-    await db.write(lambda c: pause_ops.stop(c, now=tools._now_ms()))
-    sent = len(ws.sent)
-    with pytest.raises(tools.ToolError) as ei:
-        await tools.start_trace(app, instance="main", tab_id=7)
-    assert ei.value.code == "stopped"
-    assert len(ws.sent) == sent
 
 
-async def test_stop_trace_runs_while_paused_with_the_ceiling_as_its_default_deadline(tmp_path):
-    app, cs, ws = await _paused_app(tmp_path)
+async def test_stop_trace_uses_the_ceiling_as_its_default_deadline(tmp_path):
+    app, cs, ws = await _live_app(tmp_path)
     out, f = await _run_with_response(
         lambda: tools.stop_trace(app, instance="main", tab_id=7),
         cs, ws, {"path": "/d/t.json", "bytes": 1234},
@@ -812,9 +616,9 @@ async def test_stop_trace_runs_while_paused_with_the_ceiling_as_its_default_dead
 
 # --- move_tab (§6/§9) --------------------------------------------------------
 async def test_move_tab_sends_the_command_and_omits_an_absent_index(tmp_path):
-    # The verb that closes §11's gap: relocation BETWEEN instances is the §7 open+close
-    # pair (it works only because the browsers are separate processes), and between the
-    # windows of ONE browser the agent had nothing at all.
+    # Relocation BETWEEN instances is relocate_tab's open+close pair (§11; it works only
+    # because the browsers are separate processes); between the windows of ONE browser
+    # this is the verb.
     #
     # An absent index must be ABSENT from the frame, not sent as null or as a
     # server-invented -1: the extension owns the default ("append to the end"), and one
@@ -886,20 +690,6 @@ async def test_move_tab_surfaces_the_pinned_refusal_as_its_own_code(tmp_path):
     assert ei.value.code == protocol.ERR_PINNED_CROSS_WINDOW
 
 
-async def test_move_tab_is_refused_while_stopped_and_sends_nothing(tmp_path):
-    # A move is automation like every other mutating verb (§7/§12), and the MCP door has
-    # no `force`: an agent is not a human at the keyboard.
-    db = await _make_db(tmp_path)
-    reg = Registry()
-    _cs, ws = _put_conn(reg, "main")
-    app = _app(db, reg)
-    await tools.pause(app)
-    with pytest.raises(tools.ToolError) as ei:
-        await tools.move_tab(app, instance="main", tab_id=7, window_id=3)
-    assert ei.value.code == "stopped"
-    assert ws.sent == []
-
-
 # --- execute_js: audited (§12) ----------------------------------------------
 async def test_execute_js_audited_with_mcp_session_as_auth_ctx(tmp_path):
     db = await _make_db(tmp_path)
@@ -955,20 +745,6 @@ async def test_execute_js_debugger_audited_like_execute_js(tmp_path):
     assert initiator == "mcp" and auth_ctx == "mcp-session-xyz"
     assert code == "document.title" and outcome == "ok" and url == "https://a"
     assert world == "cdp" and await_promise == 1
-
-
-async def test_execute_js_debugger_refused_while_paused_sends_nothing(tmp_path):
-    db = await _make_db(tmp_path)
-    reg = Registry()
-    cs, ws = _put_conn(reg, "main")
-    app = _app(db, reg)
-    await tools.pause(app)
-    with pytest.raises(tools.ToolError) as ei:
-        await tools.execute_js_debugger(app, instance="main", tab_id=2, code="x", auth_ctx="s")
-    assert ei.value.code == "stopped"
-    assert ws.sent == []
-    # Refused BEFORE the audit-writing send, so no row either.
-    assert await db.read(lambda c: c.execute("SELECT COUNT(*) FROM js_audit").fetchone()) == (0,)
 
 
 async def test_execute_js_debugger_returns_a_flat_value_and_caps_it(tmp_path):
@@ -1094,18 +870,6 @@ async def test_scroll_until_rejects_bad_direction_and_sends_nothing(tmp_path):
     assert ws.sent == []
 
 
-async def test_scroll_until_refused_while_paused_sends_nothing(tmp_path):
-    db = await _make_db(tmp_path)
-    reg = Registry()
-    cs, ws = _put_conn(reg, "main")
-    app = _app(db, reg)
-    await tools.pause(app)
-    with pytest.raises(tools.ToolError) as ei:
-        await tools.scroll_until(app, instance="main", tab_id=3, count_selector=".m")
-    assert ei.value.code == "stopped"
-    assert ws.sent == []
-
-
 # --- Job-API: start_js (audited) + poll_job (fixed) --------------------------
 async def test_start_js_mints_job_id_audits_and_returns_it(tmp_path):
     db = await _make_db(tmp_path)
@@ -1130,20 +894,6 @@ async def test_start_js_mints_job_id_audits_and_returns_it(tmp_path):
     row = await db.read(lambda c: c.execute(
         "SELECT initiator, auth_ctx, code, outcome, url_at_exec FROM js_audit").fetchone())
     assert row == ("mcp", "mcp-sess-j", "await scrape()", "ok", "https://a")
-
-
-async def test_start_js_refused_while_paused_sends_nothing(tmp_path):
-    db = await _make_db(tmp_path)
-    reg = Registry()
-    cs, ws = _put_conn(reg, "main")
-    app = _app(db, reg)
-    await tools.pause(app)
-    with pytest.raises(tools.ToolError) as ei:
-        await tools.start_js(app, instance="main", tab_id=2, code="x", auth_ctx="s")
-    assert ei.value.code == "stopped"
-    assert ws.sent == []
-    # Refused BEFORE the audit-writing send, so no row either.
-    assert await db.read(lambda c: c.execute("SELECT COUNT(*) FROM js_audit").fetchone()) == (0,)
 
 
 async def test_poll_job_returns_state_and_caps_value(tmp_path):
@@ -1220,10 +970,9 @@ def _reloc_responder(open_id=99):
     return _r
 
 
-async def test_relocate_tab_writes_relocate_action_initiator_mcp(tmp_path):
-    # Acceptance 2: the synchronous verb journals the PAIR relocate(done) +
-    # relocate_close(done) — the close half linked via origin_action_id, both under ONE
-    # `mcp-` pass_id.
+async def test_relocate_tab_opens_checks_closes_and_updates_the_mirror(tmp_path):
+    # The synchronous verb opens the copy, checks it, closes the source, and leaves the
+    # mirror showing the copy (with the source's clocks) and no source row.
     db = await _make_db(tmp_path)
     await _insert_instance(db, "themed", session_id="s-themed")
     await _insert_instance(db, "main", session_id="s-main-db")
@@ -1239,30 +988,19 @@ async def test_relocate_tab_writes_relocate_action_initiator_mcp(tmp_path):
         {"themed": (cs_from, ws_from), "main": (cs_to, ws_to)},
         _reloc_responder(99),
     )
-    assert out["ok"] is True and out["status"] == "done" and out["tab_id_to"] == 99
-    assert out["undo_pass_id"].startswith("mcp-")
+    assert out == {"ok": True, "tab_id_to": 99, "instance_to": "main", "status": "done"}
     # open_tab + get_tab to the target, close_tab to the source (three frames).
     cmds = [(iid, f["command"]) for iid, f in frames]
     assert cmds == [("main", protocol.CMD_OPEN_TAB), ("main", protocol.CMD_GET_TAB),
                     ("themed", protocol.CMD_CLOSE_TAB)]
-
-    rows = await db.read(lambda c: c.execute(
-        "SELECT kind, status, initiator, instance_from, instance_to, tab_id, tab_id_to, "
-        "session_id_from, session_id_to, origin_action_id, pass_id, url "
-        "FROM actions ORDER BY id"
-    ).fetchall())
-    reloc, close = rows
-    assert reloc[:9] == ("relocate", "done", "mcp", "themed", "main", 5, 99,
-                         "s-themed", "s-main-live")
-    assert close[:7] == ("relocate_close", "done", "mcp", "themed", "main", 5, 99)
-    assert close[9] == out["action_id"]            # origin_action_id -> the relocate row
-    assert reloc[10] == close[10] == out["undo_pass_id"]  # ONE mcp- pass_id for the pair
-    # The source mirror row is GONE (the sync close removed it); the copy stays in target.
+    # The source mirror row is GONE (the sync close removed it); the copy stays in target
+    # with the source's clocks, so it does not read as younger than the tab it replaced.
     assert await db.read(lambda c: c.execute(
         "SELECT COUNT(*) FROM tabs WHERE instance_id='themed'").fetchone()) == (0,)
     assert await db.read(lambda c: c.execute(
-        "SELECT url FROM tabs WHERE instance_id='main' AND tab_id=99").fetchone()) == (
-        "https://grafana/dash",)
+        "SELECT url, opened_at, last_active_at FROM tabs "
+        "WHERE instance_id='main' AND tab_id=99").fetchone()) == (
+        "https://grafana/dash", 100, 200)
 
 
 async def test_relocate_tab_untouched_source_completes_done_and_leaves_source(tmp_path):
@@ -1408,7 +1146,7 @@ async def test_expected_session_stamps_passed_not_live_after_reconnect(tmp_path)
 async def test_relocate_tab_mismatched_expected_session_from_refuses(tmp_path):
     # Acceptance 6: a mismatched expected_session_from means the SOURCE browser restarted
     # since the agent read the session; relocate refuses and opens NOTHING — no copy row in
-    # `tabs`, no `relocate` row in `actions` — because the guard fires BEFORE phase A.
+    # `tabs` — because the guard fires BEFORE the open.
     db = await _make_db(tmp_path)
     await _insert_instance(db, "themed", session_id="s-themed")
     await _insert_instance(db, "main", session_id="s-main")
@@ -1422,11 +1160,9 @@ async def test_relocate_tab_mismatched_expected_session_from_refuses(tmp_path):
             expected_session_from="s-OLD",
         )
     assert ei.value.code == protocol.ERR_STALE_SESSION
-    assert ws.sent == []  # phase A never opened a copy in the target
+    assert ws.sent == []  # no copy was ever opened in the target
     assert await db.read(lambda c: c.execute(
         "SELECT COUNT(*) FROM tabs WHERE instance_id='main'").fetchone()) == (0,)
-    assert await db.read(lambda c: c.execute(
-        "SELECT COUNT(*) FROM actions").fetchone()) == (0,)
 
 
 async def test_relocate_tab_matching_expected_session_from_proceeds(tmp_path):
@@ -1458,10 +1194,7 @@ async def test_relocate_tab_matching_expected_session_from_proceeds(tmp_path):
     assert close["sessionId"] == "s-themed"
     assert close["params"]["expect"] == {
         "url": "https://grafana/dash", "notAudible": True, "notPinned": True,
-    }  # NO minIdleMs — the agent chose this tab (#48)
-    row = await db.read(lambda c: c.execute(
-        "SELECT session_id_from FROM actions WHERE kind='relocate'").fetchone())
-    assert row == ("s-themed",)
+    }  # no idle-age guard — the agent chose this tab (#48)
 
 
 async def test_relocate_source_reconnect_after_precheck_stamps_the_passed_session(tmp_path):
@@ -1503,16 +1236,14 @@ async def test_relocate_source_reconnect_after_precheck_stamps_the_passed_sessio
 
 
 async def _no_new_rows(db):
-    """Assert no copy landed in the target and no action row was journalled."""
+    """Assert no copy landed in the target."""
     assert await db.read(lambda c: c.execute(
         "SELECT COUNT(*) FROM tabs WHERE instance_id='main'").fetchone()) == (0,)
-    assert await db.read(lambda c: c.execute(
-        "SELECT COUNT(*) FROM actions").fetchone()) == (0,)
 
 
 async def test_relocate_pinned_source_refused_before_open(tmp_path):
     # Acceptance 5: a PINNED source is refused with precondition_failed BEFORE open_tab —
-    # phase B's notPinned guard could never close it, so nothing is opened or written.
+    # the close's notPinned guard could never close it, so nothing is opened or written.
     db = await _make_db(tmp_path)
     await _insert_instance(db, "themed", session_id="s-themed")
     await _insert_instance(db, "main", session_id="s-main")
@@ -1546,8 +1277,8 @@ async def test_relocate_audible_source_refused_before_open(tmp_path):
 
 
 async def test_relocate_active_in_focused_window_refused_before_open(tmp_path):
-    # Guard 4 (#48), active-in-focus arm: a tab ACTIVE in the source's FOCUSED window is
-    # un-closeable by phase B, so it is refused before open. Non-vacuity: the SAME tab in a
+    # Active-in-focus arm (#48): a tab ACTIVE in the source's FOCUSED window is the one the
+    # human is looking at, so it is refused before open. Non-vacuity: the SAME tab in a
     # NON-focused window (or non-active) relocates — covered by the happy-path tests.
     db = await _make_db(tmp_path)
     await _insert_instance(db, "themed", session_id="s-themed", focused_window_id=7)
@@ -1585,7 +1316,7 @@ async def test_relocate_active_but_not_in_focused_window_is_allowed(tmp_path):
 
 
 async def test_relocate_copy_gone_between_open_and_check_is_half(tmp_path):
-    # Acceptance 7: the copy vanishes between step 3 and the copy check (get_tab =>
+    # Acceptance 7: the copy vanishes between the open and the copy check (get_tab =>
     # no_such_tab). The verb degrades to status:"half", reason:"copy_gone", and NEVER
     # touches the source — no close_tab is sent and the source tab stays in the mirror.
     db = await _make_db(tmp_path)
@@ -1609,17 +1340,14 @@ async def test_relocate_copy_gone_between_open_and_check_is_half(tmp_path):
     )
     assert out["status"] == "half" and out["reason"] == "copy_gone"
     assert [f["command"] for _, f in frames] == [protocol.CMD_OPEN_TAB, protocol.CMD_GET_TAB]
-    # Source untouched: its mirror row survives; the relocate row is live, the close pending.
+    # Source untouched: its mirror row survives.
     assert await db.read(lambda c: c.execute(
         "SELECT COUNT(*) FROM tabs WHERE instance_id='themed' AND tab_id=5").fetchone()) == (1,)
-    statuses = await db.read(lambda c: c.execute(
-        "SELECT kind, status FROM actions ORDER BY id").fetchall())
-    assert statuses == [("relocate", "done"), ("relocate_close", "pending")]
 
 
 async def test_relocate_target_disconnected_open_fails_no_rows(tmp_path):
     # Acceptance 8: the target has no live socket. open_tab fails no_connection and NOTHING
-    # is written (no copy tab, no action rows). The source tab (the seed) is untouched.
+    # is written (no copy tab). The source tab (the seed) is untouched.
     db = await _make_db(tmp_path)
     await _insert_instance(db, "themed", session_id="s-themed")
     await _insert_instance(db, "main", session_id="s-main")
@@ -1637,8 +1365,7 @@ async def test_relocate_target_disconnected_open_fails_no_rows(tmp_path):
 
 async def test_relocate_source_closed_by_someone_completes_done(tmp_path):
     # Acceptance 9: the source is closed by someone between the steps, so the source close
-    # returns no_such_tab. The goal is reached: relocate_close => done (reason no_such_tab),
-    # the source mirror row is dropped, and the relocation is NOT left live.
+    # returns no_such_tab. The goal is reached: done, and the source mirror row is dropped.
     db = await _make_db(tmp_path)
     await _insert_instance(db, "themed", session_id="s-themed")
     await _insert_instance(db, "main", session_id="s-main")
@@ -1660,20 +1387,13 @@ async def test_relocate_source_closed_by_someone_completes_done(tmp_path):
         {"themed": (cs_from, ws_from), "main": (cs_to, ws_to)}, responder,
     )
     assert out["status"] == "done"
-    close = await db.read(lambda c: c.execute(
-        "SELECT status, reason FROM actions WHERE kind='relocate_close'").fetchone())
-    assert close == ("done", protocol.ERR_NO_SUCH_TAB)
-    # Source row dropped; the relocation is retired (a done relocate_close => not live).
     assert await db.read(lambda c: c.execute(
         "SELECT COUNT(*) FROM tabs WHERE instance_id='themed' AND tab_id=5").fetchone()) == (0,)
-    from src.curator.mirror import load_mirror
-    assert (await db.read(load_mirror)).live_relocations == []
 
 
 async def test_relocate_precondition_failed_on_close_is_half(tmp_path):
-    # Step-6 precondition_failed (source turned pinned/audible/active after the pre-check):
-    # relocate_close => failed, response half; a FAILED close leaves the relocation live so
-    # the pass's phase B retries it.
+    # The close answers precondition_failed (the source turned pinned/audible or left its url
+    # after the pre-check): half, and the source mirror row stays.
     db = await _make_db(tmp_path)
     await _insert_instance(db, "themed", session_id="s-themed")
     await _insert_instance(db, "main", session_id="s-main")
@@ -1695,21 +1415,14 @@ async def test_relocate_precondition_failed_on_close_is_half(tmp_path):
         {"themed": (cs_from, ws_from), "main": (cs_to, ws_to)}, responder,
     )
     assert out["status"] == "half" and out["reason"] == protocol.ERR_PRECONDITION_FAILED
-    close = await db.read(lambda c: c.execute(
-        "SELECT status, reason FROM actions WHERE kind='relocate_close'").fetchone())
-    assert close == ("failed", protocol.ERR_PRECONDITION_FAILED)
-    # A failed relocate_close does NOT retire the relocation (mirror.py): still live.
-    from src.curator.mirror import load_mirror
-    assert len((await db.read(load_mirror)).live_relocations) == 1
+    assert await db.read(lambda c: c.execute(
+        "SELECT COUNT(*) FROM tabs WHERE instance_id='themed' AND tab_id=5").fetchone()) == (1,)
 
 
-async def test_relocate_connection_class_close_stays_pending_half(tmp_path):
-    # Step-6 close returns a CONNECTION-class code (no_connection/timeout/stale_session):
-    # the close is UNKNOWN, so the relocate_close stays PENDING (NOT failed, NOT done) and
-    # the response is half — reconcile finishes it. This is the data-loss-adjacent branch:
-    # a regression that dropped the source, marked done, or set failed would pass every
-    # other test. The source row must remain, and the PENDING close excludes the relocate
-    # from live_relocations (so phase B does not double-close it before reconcile).
+async def test_relocate_connection_class_close_is_half_and_keeps_the_source(tmp_path):
+    # The close returns a CONNECTION-class code (no_connection/timeout/stale_session): the
+    # close is UNKNOWN, so the response is half and the source row stays. A regression that
+    # dropped the source or reported done would pass every other test.
     db = await _make_db(tmp_path)
     await _insert_instance(db, "themed", session_id="s-themed")
     await _insert_instance(db, "main", session_id="s-main")
@@ -1731,135 +1444,14 @@ async def test_relocate_connection_class_close_stays_pending_half(tmp_path):
         {"themed": (cs_from, ws_from), "main": (cs_to, ws_to)}, responder,
     )
     assert out["status"] == "half" and out["reason"] == protocol.ERR_NO_CONNECTION
-    close = await db.read(lambda c: c.execute(
-        "SELECT status FROM actions WHERE kind='relocate_close'").fetchone())
-    assert close == ("pending",)  # NOT failed, NOT done — reconcile will resolve it
     # The source tab was NOT dropped (its close is uncertain).
     assert await db.read(lambda c: c.execute(
         "SELECT COUNT(*) FROM tabs WHERE instance_id='themed' AND tab_id=5").fetchone()) == (1,)
-    # A PENDING relocate_close excludes the relocation from live_relocations — phase B will
-    # not double-close it; reconcile (read_pending_closes) picks the row up later.
-    from src.curator.mirror import load_mirror
-    assert len((await db.read(load_mirror)).live_relocations) == 0
 
 
-async def test_relocate_refused_while_paused_sends_nothing(tmp_path):
-    # Acceptance 11: the verb refuses while the emergency stop is armed and sends no
-    # frames. The stop is indefinite (curator_stopped_at); its refusal code is "stopped".
-    db = await _make_db(tmp_path)
-    await _insert_instance(db, "themed", session_id="s-themed")
-    await _insert_instance(db, "main", session_id="s-main")
-    await _insert_tab(db, "themed", 5, url="https://grafana/dash")
-    now = tools._now_ms()
-    await db.write(lambda c: pause_ops.stop(c, now=now))
-    reg = Registry()
-    _cs_from, ws_from = _put_conn(reg, "themed", session_id="s-themed")
-    _cs_to, ws_to = _put_conn(reg, "main", session_id="s-main")
-    app = _app(db, reg)
-    with pytest.raises(tools.ToolError) as ei:
-        await tools.relocate_tab(app, instance_from="themed", tab_id=5, instance_to="main")
-    assert ei.value.code == "stopped"
-    assert ws_from.sent == [] and ws_to.sent == []  # no frame reached any socket
-    await _no_new_rows(db)
-
-
-# --- pause (stop) / resume (start) -------------------------------------------
-async def test_pause_writes_setting_and_bumps_epoch(tmp_path):
-    db = await _make_db(tmp_path)
-    app = _app(db)
-    before = await db.read(lease.read_lease)
-    out = await tools.pause(app)
-    assert out["ok"] is True and out["stopped_at"] is not None
-    after = await db.read(lease.read_lease)
-    assert after["epoch"] == before["epoch"] + 1          # bump_epoch fenced any pass
-    assert await db.read(lambda c: get_setting(c, "curator_stopped_at")) == str(out["stopped_at"])
-
-    # `minutes` is accepted for backward compatibility and IGNORED — the stop is
-    # indefinite and idempotent on the timestamp.
-    out2 = await tools.pause(app, minutes=10)
-    assert out2["stopped_at"] == out["stopped_at"]
-
-    await tools.resume(app)
-    assert await db.read(pause_ops.read_stopped_at) is None
-
-
-async def test_mcp_resume_runs_a_pass_like_the_http_twin(tmp_path):
-    """§7/§11 parity: a manual start runs a pass IMMEDIATELY, whichever door it came
-    through, so an agent's resume does not leave the curator idle until the next tick.
-    Fails (no `pass` key, no `passes` row) if the tool only writes settings."""
-    db = await _make_db(tmp_path)
-    app = _app(db)
-    await tools.pause(app)
-
-    out = await tools.resume(app)
-    assert out["ok"] is True
-    assert "ttl_shift_ms" in out
-    # A REAL pass ran (no instances are connected here → no_ready_instances) and left
-    # its row in `passes`, exactly like DELETE /api/pause does.
-    assert out["pass"]["status"] == "no_ready_instances"
-    assert await db.read(
-        lambda c: c.execute("SELECT COUNT(*) FROM passes").fetchone()
-    ) == (1,)
-
-
-async def test_mcp_resume_against_an_empty_world_leaves_the_latch_armed(tmp_path):
-    """§7/§11 parity, the other half: the agent's resume against a fleet that answered
-    NOTHING must not eat the armed plan.
-
-    The tool is the same door as ``DELETE /api/pause`` (both run
-    :func:`src.api.pause.resume_now`), whose pass recomputes the plan FROM the ready
-    instances. Here zero instances are connected, so the recomputed plan is empty by
-    construction — no evidence that the armed 30-action plan shrank. The pass runs,
-    reports ``no_ready_instances``, and leaves the latch untouched (value included):
-    clearing on an evidence-free pass would make ``resume_pending`` flap with fleet
-    connectivity. Fails if the runner clears the latch on a pass with an empty ready
-    set.
-    """
-    from src.db.settings_store import set_setting
-
-    db = await _make_db(tmp_path)
-    app = _app(db)
-    latch = '{"since": 1, "plan": {"total": 30, "threshold": 20}}'
-    await db.write(lambda c: set_setting(c, pause_ops.RESUME_PENDING_KEY, latch))
-    assert (await tools.list_instances(app))["resume_pending"] is True
-
-    out = await tools.resume(app)
-    assert out["ok"] is True
-    # A REAL pass ran (nothing is connected → no_ready_instances) ...
-    assert out["pass"]["status"] == "no_ready_instances", out["pass"]
-    # ... and the latch SURVIVED with its plan value UNCHANGED — not cleared, not
-    # overwritten by the empty plan this pass computed.
-    assert (await tools.list_instances(app))["resume_pending"] is True
-    assert await db.read(
-        lambda c: get_setting(c, pause_ops.RESUME_PENDING_KEY)
-    ) == latch
-
-
-async def test_list_instances_exposes_resume_pending(tmp_path):
-    """§7's visibility rule for the latch: an armed over-threshold plan «выводится в
-    статус-полосу и ждёт одного подтверждающего клика», and ``list_instances`` is the
-    agent's window into the same fact.
-
-    Without it an agent sees no relocations happening and concludes the curator is
-    broken, when it is deliberately deferring an over-threshold plan behind a click."""
-    db = await _make_db(tmp_path)
-    app = _app(db)
-    assert (await tools.list_instances(app))["resume_pending"] is False
-
-    from src.db.settings_store import set_setting
-    await db.write(lambda c: set_setting(
-        c, pause_ops.RESUME_PENDING_KEY, '{"since": 1, "plan": {"closures": 3}}'
-    ))
-    assert (await tools.list_instances(app))["resume_pending"] is True
-
-    # Cleared (as an executing pass would clear it) → flag drops again.
-    await db.write(lambda c: set_setting(c, pause_ops.RESUME_PENDING_KEY, ""))
-    assert (await tools.list_instances(app))["resume_pending"] is False
-
-
-async def test_mcp_merge_windows_delegates_to_the_shared_core(tmp_path):
-    # §9: one implementation behind the startpage button and the MCP tool. The tool
-    # must surface the extension's `merged` count, not a bespoke shape.
+# --- merge_windows (§9) ------------------------------------------------------
+async def test_merge_windows_surfaces_the_extensions_merged_count(tmp_path):
+    # The tool must surface the extension's `merged` count, not a bespoke shape.
     db = await _make_db(tmp_path)
     reg = Registry()
     cs, ws = _put_conn(reg, "main")
@@ -1869,14 +1461,13 @@ async def test_mcp_merge_windows_delegates_to_the_shared_core(tmp_path):
         cs, ws, {"merged": 4},
     )
     assert frame["command"] == protocol.CMD_MERGE_WINDOWS
-    assert out["ok"] is True and out["merged"] == 4
+    assert frame["params"] == {}
+    assert out == {"ok": True, "result": {"merged": 4}, "merged": 4}
 
 
-async def test_merge_windows_forwards_expected_session_through_the_core(tmp_path):
-    # #47: expected_session must reach send_command THROUGH the shared merge core, so
-    # the frame stamps the PINNED session (not the live 'sess-1'). Reddens if the tool
-    # or the core drops the forward — a mutation deleting expected_session=expected_session
-    # at src/api/instances.py would then stamp the live session here.
+async def test_merge_windows_forwards_expected_session(tmp_path):
+    # #47: expected_session must reach send_command, so the frame stamps the PINNED session
+    # (not the live 'sess-1'). Reddens if the tool drops the forward.
     db = await _make_db(tmp_path)
     reg = Registry()
     cs, ws = _put_conn(reg, "main")  # live session is 'sess-1'
@@ -1889,67 +1480,7 @@ async def test_merge_windows_forwards_expected_session_through_the_core(tmp_path
     assert frame["sessionId"] == "pinned-99"
 
 
-async def test_pause_refuses_mutating_verb_and_sends_nothing(tmp_path):
-    db = await _make_db(tmp_path)
-    reg = Registry()
-    cs, ws = _put_conn(reg, "main")
-    app = _app(db, reg)
-    await tools.pause(app)  # arm the stop
-
-    with pytest.raises(tools.ToolError) as ei:
-        await tools.open_tab(app, instance="main", url="https://a", auth_ctx="s")
-    assert ei.value.code == "stopped"
-    assert ws.sent == []  # the mutating verb never reached the socket
-
-    # A read is NOT gated by the stop.
-    assert "instances" in await tools.list_instances(app)
-    # After resume the same verb proceeds. (resume itself runs a pass — §7 — so it puts
-    # its own snapshot_request on the socket; _run_with_response waits for a NEW frame.)
-    await tools.resume(app)
-    out, _frame = await _run_with_response(
-        lambda: tools.open_tab(app, instance="main", url="https://a", auth_ctx="s"),
-        cs, ws, {"tabId": 1},
-    )
-    assert out["ok"] is True
-
-
-# --- run_pass ----------------------------------------------------------------
-async def test_run_pass_dry_run_writes_nothing(tmp_path):
-    db = await _make_db(tmp_path)
-    out = await tools.run_pass(_app(db), dry_run=True)
-    assert out["status"] == "dry_run"
-    assert await db.read(lambda c: c.execute("SELECT COUNT(*) FROM actions").fetchone()) == (0,)
-    assert await db.read(lambda c: c.execute("SELECT COUNT(*) FROM passes").fetchone()) == (0,)
-
-
-# --- #46: list_tabs filters, dup marking, window summary, minus favicon ------
-async def test_list_tabs_omits_fav_icon_url_but_state_reader_keeps_it(tmp_path):
-    # Acceptance 1: fav_icon_url is projected OUT of list_tabs (no agent consumer), while
-    # the shared reader (the /api/state / build_state path) still carries it — the drop
-    # lives in the MCP adapter over the rows, NOT in the SQL surface.
-    db = await _make_db(tmp_path)
-    await _insert_instance(db, "main", connected=0)
-    await _insert_tab(db, "main", 1, url="https://a", fav_icon_url="https://a/favicon.ico")
-    out = await tools.list_tabs(_app(db))
-    assert [t["tab_id"] for t in out["tabs"]] == [1]
-    assert all("fav_icon_url" not in t for t in out["tabs"])
-    # The canonical SQL selection is untouched — the row still has the favicon.
-    rows = await db.read(state_read._read_tabs)
-    assert rows[0]["fav_icon_url"] == "https://a/favicon.ico"
-
-
-async def test_build_state_reader_unbroken_by_new_filter_params(tmp_path):
-    # Acceptance 4: build_state calls the SHARED _read_tabs with no filter args; the new
-    # optional params must default to None so /api/state's reader is unbroken and still
-    # exposes fav_icon_url.
-    db = await _make_db(tmp_path)
-    await _insert_instance(db, "main", connected=0)
-    await _insert_tab(db, "main", 1, url="https://a", fav_icon_url="f")
-    state = await db.read(lambda c: state_read.build_state(c, 123))
-    assert [t["tab_id"] for t in state["tabs"]] == [1]
-    assert state["tabs"][0]["fav_icon_url"] == "f"
-
-
+# --- #46: list_tabs filters, dup marking, window summary --------------------
 async def test_list_tabs_filters_by_instance_window_and_url(tmp_path):
     # Acceptance 2: each of the three filters narrows correctly (url_contains is
     # case-INsensitive).
@@ -2084,27 +1615,26 @@ async def test_read_tools_return_dict_no_structured_content_and_failure_shape(tm
 
 # --- §12 parity: degraded mode refuses tools (through the real _guarded wrapper) --
 async def test_mcp_tools_refuse_in_degraded_mode(tmp_path):
-    # A failed migration => degraded => /api/* returns 503 and the curator driver does
-    # not run. The MCP layer must refuse too, or an agent could write against an
-    # unverified schema. Exercised through the REGISTERED tool (build_mcp + _guarded),
-    # not the bare handler, so it covers the wrapper's gate. Asserted by the side
-    # effect (no rule written) — robust to call_tool's return wrapping.
+    # A failed migration => degraded => /api/* returns 503. The MCP layer must refuse too,
+    # or an agent could write against an unverified schema. Exercised through the
+    # REGISTERED tool (build_mcp + _guarded), not the bare handler, so it covers the
+    # wrapper's gate. Asserted by the side effect (the note stays open) — robust to
+    # call_tool's return wrapping.
     from src.mcpiface.server import build_mcp
     db = await _make_db(tmp_path)
     try:
         app = _app(db)
+        note_id = await _note(db, "https://a.test/")
         app.state.degraded = True
         mcp = build_mcp(SimpleNamespace(app=app))
         try:
-            await mcp.call_tool(
-                "upsert_rule",
-                {"rule": {"pattern": "x.com", "instance_id": "main"}, "confirm_impact": True},
-            )
+            await mcp.call_tool("mark_page_notes_done", {"ids": [note_id]})
         except Exception:
             pass  # a refusal may surface as an error; the point is that nothing was written
-        # Drop the _guarded degraded gate and this rule gets written => count becomes 1.
-        n = await db.read(lambda c: c.execute("SELECT COUNT(*) FROM rules").fetchone())
-        assert n[0] == 0
+        # Drop the _guarded degraded gate and the note gets closed => done_at is set.
+        row = await db.read(lambda c: c.execute(
+            "SELECT done_at FROM page_notes WHERE id = ?", (note_id,)).fetchone())
+        assert row == (None,)
     finally:
         await db.close()
 
@@ -2221,26 +1751,7 @@ async def test_bulk_invalid_args_gates_send_no_frame(tmp_path):
     assert ws.sent == []  # not one frame left, for any of them
 
 
-async def test_bulk_verbs_refused_while_paused_send_nothing(tmp_path):
-    # Acceptance 11: the pause gate refuses every bulk verb and sends no frame.
-    db = await _make_db(tmp_path)
-    reg = Registry()
-    cs, ws = _put_conn(reg, "main", session_id="s1")
-    app = _app(db, reg)
-    await db.write(lambda c: pause_ops.stop(c, now=tools._now_ms()))
-    calls = [
-        lambda: tools.close_tab(app, instance="main", tab_ids=[1, 2]),
-        lambda: tools.move_tab(app, instance="main", tab_ids=[1, 2], window_id=3),
-        lambda: tools.relocate_tab(app, instance_from="main", instance_to="main", tab_ids=[1, 2]),
-    ]
-    for call in calls:
-        with pytest.raises(tools.ToolError) as ei:
-            await call()
-        assert ei.value.code == "stopped"
-    assert ws.sent == []
-
-
-# --- #49 bulk relocate: two frames, dedup, one pass_id -----------------------
+# --- #49 bulk relocate: three frames, dedup ----------------------------------
 def _bulk_reloc_responder(open_ids):
     """Answer the bulk relocate's THREE frames: open_tab {items} assigns each opened copy a
     tabId from ``open_ids`` (in item order); get_tab {items} copy-check reports every copy
@@ -2303,10 +1814,10 @@ async def test_relocate_bulk_two_frames_per_item_status_and_copies(tmp_path):
 
 
 async def test_relocate_bulk_copy_gone_between_open_and_close_leaves_source(tmp_path):
-    # FIX 1 (#49 data-loss guard): a target restart between the open and the close destroys
-    # ONE copy. The get_tab copy-check catches it — that item is half/copy_gone, its SOURCE is
-    # NOT closed (mirror row survives) and its relocate_close is left PENDING for reconcile;
-    # the other item, whose copy is present, completes done and its source is dropped.
+    # #49 data-loss guard: a target restart between the open and the close destroys ONE
+    # copy. The get_tab copy-check catches it — that item is half/copy_gone and its SOURCE is
+    # NOT closed (mirror row survives); the other item, whose copy is present, completes done
+    # and its source is dropped.
     db = await _make_db(tmp_path)
     await _insert_instance(db, "themed", session_id="s-themed")
     await _insert_instance(db, "main", session_id="s-main")
@@ -2356,11 +1867,6 @@ async def test_relocate_bulk_copy_gone_between_open_and_close_leaves_source(tmp_
     # The done item's source (tab 5) IS gone.
     assert await db.read(lambda c: c.execute(
         "SELECT COUNT(*) FROM tabs WHERE instance_id='themed' AND tab_id=5").fetchone()) == (0,)
-    # The copy_gone item's relocate_close is still PENDING; the done item's is done.
-    rows = await db.read(lambda c: c.execute(
-        "SELECT tab_id, status FROM actions WHERE kind='relocate_close' ORDER BY tab_id"
-    ).fetchall())
-    assert rows == [(5, "done"), (6, "pending")]
 
 
 async def test_relocate_bulk_dedup_same_url_drops_the_second(tmp_path):
@@ -2410,46 +1916,10 @@ async def test_relocate_bulk_dedup_against_target_existing_url(tmp_path):
         {"themed": (cs_from, ws_from), "main": (cs_to, ws_to)},
         _bulk_reloc_responder([]),
     )
-    assert out["results"][0] == {"index": 0, "ok": False, "error": "duplicate", "tab_id": 5}
-    assert out["undo_pass_id"] is None  # nothing opened => no pass
-    # No frame was ever sent (the only item was deduped before phase A).
+    assert out == {"ok": True, "results": [
+        {"index": 0, "ok": False, "error": "duplicate", "tab_id": 5}]}
+    # No frame was ever sent (the only item was deduped before the open).
     assert [c for _iid, c in [(iid, f["command"]) for iid, f in frames]] == []
-
-
-async def test_relocate_bulk_one_undo_pass_id_reverses_the_whole_batch(tmp_path):
-    # Acceptance 7: the batch shares ONE undo_pass_id; undo sees it as one unit-set.
-    from src.api.undo import _classify, _read_pass_actions
-
-    db = await _make_db(tmp_path)
-    await _insert_instance(db, "themed", session_id="s-themed")
-    await _insert_instance(db, "main", session_id="s-main")
-    await _insert_tab(db, "themed", 5, url="https://a/x", opened_at=100, last_active_at=200)
-    await _insert_tab(db, "themed", 6, url="https://b/y", opened_at=100, last_active_at=200)
-    reg = Registry()
-    cs_from, ws_from = _put_conn(reg, "themed", session_id="s-themed")
-    cs_to, ws_to = _put_conn(reg, "main", session_id="s-main")
-    app = _app(db, reg)
-
-    out, _ = await _drive(
-        lambda: tools.relocate_tab(app, instance_from="themed", tab_ids=[5, 6],
-                                   instance_to="main"),
-        {"themed": (cs_from, ws_from), "main": (cs_to, ws_to)},
-        _bulk_reloc_responder([101, 102]),
-    )
-    pid = out["undo_pass_id"]
-    assert pid and pid.startswith("mcp-")
-    rows = await db.read(lambda c: _read_pass_actions(c, pid))
-    # All FOUR rows (2 relocate + 2 relocate_close) share the ONE pass_id.
-    kinds = sorted((r["kind"], r["status"]) for r in rows)
-    assert kinds == [("relocate", "done"), ("relocate", "done"),
-                     ("relocate_close", "done"), ("relocate_close", "done")]
-    # No `passes` row is written for a synthetic mcp- pass.
-    assert await db.read(lambda c: c.execute(
-        "SELECT COUNT(*) FROM passes WHERE pass_id=?", (pid,)).fetchone()) == (0,)
-    # Undo classifies the batch as TWO units and requires confirm (impact>0), like a pass.
-    cls = _classify(rows)
-    assert cls["relocations"] == 2
-    assert cls["reopens"] == 2 and cls["copy_closes"] == 2 and cls["impact"] > 0
 
 
 # --- the shared result cap ---------------------------------------------------
@@ -2729,18 +2199,6 @@ async def test_get_text_cap_is_enforced_even_by_an_extension_that_ignores_maxByt
     assert out["truncated"] is True and out["total_bytes"] == 500
 
 
-async def test_get_text_is_refused_while_stopped_and_sends_nothing(tmp_path):
-    db = await _make_db(tmp_path)
-    reg = Registry()
-    _cs, ws = _put_conn(reg, "main")
-    app = _app(db, reg)
-    await tools.pause(app)
-    with pytest.raises(tools.ToolError) as ei:
-        await tools.get_text(app, instance="main", tab_id=2)
-    assert ei.value.code == "stopped"
-    assert ws.sent == []
-
-
 # --- screenshot: the picture twin of get_text (§6) ---------------------------
 async def test_screenshot_returns_the_image_shape_and_writes_NO_js_audit_row(tmp_path):
     """An ORDINARY read like get_text: no js_audit row, and the tool passes the extension's
@@ -2823,18 +2281,6 @@ async def test_screenshot_default_cap_admits_a_normal_frame(tmp_path):
     assert out["ok"] is True and out["width"] == 800
 
 
-async def test_screenshot_refused_while_stopped_and_sends_nothing(tmp_path):
-    db = await _make_db(tmp_path)
-    reg = Registry()
-    _cs, ws = _put_conn(reg, "main")
-    app = _app(db, reg)
-    await tools.pause(app)
-    with pytest.raises(tools.ToolError) as ei:
-        await tools.screenshot(app, instance="main", tab_id=2)
-    assert ei.value.code == "stopped"
-    assert ws.sent == []
-
-
 async def test_screenshot_rejects_bad_args_before_the_round_trip(tmp_path):
     # format / quality / max_bytes are validated BEFORE the command leaves the socket, so a bad
     # argument never costs a round trip (nor makes the extension ship a frame under a bad cap).
@@ -2881,22 +2327,6 @@ async def test_set_input_carries_the_contenteditable_kind_through(tmp_path):
     assert out == {"ok": True, "kind": "contenteditable"}
 
 
-async def test_set_input_is_refused_while_paused_and_sends_nothing(tmp_path):
-    # A MUTATION: gated by the stop switch exactly like navigate_tab. The stop gates every
-    # browser-reaching verb, get_text included (see test_get_text_is_refused_while_stopped above);
-    # the mutation is what sets set_input apart, not the gate. The refusal must land BEFORE the
-    # frame reaches the socket.
-    db = await _make_db(tmp_path)
-    reg = Registry()
-    _cs, ws = _put_conn(reg, "main")
-    app = _app(db, reg)
-    await tools.pause(app)
-    with pytest.raises(tools.ToolError) as ei:
-        await tools.set_input(app, instance="main", tab_id=2, selector="#a", value="x")
-    assert ei.value.code == "stopped"
-    assert ws.sent == []
-
-
 # --- click: the FIXED-but-MUTATING click (§12) -------------------------------
 async def test_click_sends_selector_as_click_and_returns_ok(tmp_path):
     """FIXED body like set_input (no js_audit row), but a MUTATION. selector rides as DATA and
@@ -2913,20 +2343,6 @@ async def test_click_sends_selector_as_click_and_returns_ok(tmp_path):
     assert frame["params"] == {"tabId": 2, "selector": "#save"}
     # No arbitrary code ran, so there is nothing to audit — the same §12 line as set_input.
     assert await db.read(lambda c: c.execute("SELECT COUNT(*) FROM js_audit").fetchone()) == (0,)
-
-
-async def test_click_is_refused_while_paused_and_sends_nothing(tmp_path):
-    # A MUTATION: gated by the stop switch exactly like set_input/navigate_tab. The refusal must
-    # land BEFORE the frame reaches the socket.
-    db = await _make_db(tmp_path)
-    reg = Registry()
-    _cs, ws = _put_conn(reg, "main")
-    app = _app(db, reg)
-    await tools.pause(app)
-    with pytest.raises(tools.ToolError) as ei:
-        await tools.click(app, instance="main", tab_id=2, selector="#a")
-    assert ei.value.code == "stopped"
-    assert ws.sent == []
 
 
 # --- download_file: FIXED-function (url is DATA, not audited) like navigate_tab --------------
@@ -2968,21 +2384,6 @@ async def test_download_file_includes_filename_only_when_passed(tmp_path):
     )
     assert frame["params"] == {"url": "https://host/a.bin", "timeoutMs": 5000,
                                "filename": "sub/a.bin"}
-
-
-async def test_download_file_is_refused_while_paused_and_sends_nothing(tmp_path):
-    # Pause-gated like every verb reaching the browser; the refusal lands BEFORE the socket, and
-    # the fixed-function verb writes no js_audit row either way.
-    db = await _make_db(tmp_path)
-    reg = Registry()
-    _cs, ws = _put_conn(reg, "main")
-    app = _app(db, reg)
-    await tools.pause(app)
-    with pytest.raises(tools.ToolError) as ei:
-        await tools.download_file(app, instance="main", url="https://host/a.bin")
-    assert ei.value.code == "stopped"
-    assert ws.sent == []
-    assert await db.read(lambda c: c.execute("SELECT COUNT(*) FROM js_audit").fetchone()) == (0,)
 
 
 # --- wait_for ----------------------------------------------------------------
@@ -3246,7 +2647,8 @@ async def test_navigate_tab_refuses_an_OLD_extension_with_its_OWN_code(tmp_path)
 
 
 async def test_navigate_tab_without_a_wait_keeps_its_pre_wave_answer(tmp_path):
-    # The reset path (§8) reads this shape; omitting the parameter must reproduce it.
+    # Without wait_until the verb answers the bare ``{ok, result}`` shape (§11); omitting
+    # the parameter must reproduce it.
     db = await _make_db(tmp_path)
     reg = Registry()
     cs, ws = _put_conn(reg, "main")
@@ -3293,107 +2695,6 @@ async def test_wake_tab_carries_the_wait_and_a_longer_socket_budget(tmp_path, mo
     assert seen["cmd_timeout_ms"] > 30000  # the socket outlives the poll deadline
 
 
-async def test_wake_tab_is_refused_while_stopped_and_sends_nothing(tmp_path):
-    # wake_tab reloads the tab — a MUTATION — so the stop switch refuses it, like navigate_tab,
-    # and no frame leaves the socket.
-    db = await _make_db(tmp_path)
-    reg = Registry()
-    _cs, ws = _put_conn(reg, "main")
-    app = _app(db, reg)
-    await tools.pause(app)
-    with pytest.raises(tools.ToolError) as ei:
-        await tools.wake_tab(app, instance="main", tab_id=2)
-    assert ei.value.code == "stopped"
-    assert ws.sent == []
-
-
-# --- exemptions: the agent's «не трогать» lease (§10/§11) --------------------
-async def _known_instance(db, iid="main"):
-    await _insert_instance(db, iid)
-
-
-async def test_set_list_clear_exemption_round_trip(tmp_path):
-    db = await _make_db(tmp_path)
-    await _known_instance(db)
-    app = _app(db)
-    out = await tools.set_exemption(app, instance="main", url="https://a/b?x=1", ttl_s=600)
-    assert out["ok"] is True
-    ex = out["exemption"]
-    assert ex["instance_id"] == "main" and ex["reason"] == "mcp"
-    assert ex["until"] > tools._now_ms()
-
-    listed = await tools.list_exemptions(app)
-    assert [e["url"] for e in listed["exemptions"]] == ["https://a/b?x=1"]
-    # The pass matches on the NORMALIZED url, so the row carries it for the agent to see.
-    assert listed["exemptions"][0]["url_norm"] == "https://a/b"
-
-    # A repeat REFRESHES the deadline instead of growing a second row (PK is the pair).
-    again = await tools.set_exemption(app, instance="main", url="https://a/b?x=1",
-                                      ttl_s=1200, reason="task-42")
-    assert again["exemption"]["until"] > ex["until"]
-    listed = await tools.list_exemptions(app)
-    assert len(listed["exemptions"]) == 1 and listed["exemptions"][0]["reason"] == "task-42"
-
-    assert await tools.clear_exemption(app, instance="main", url="https://a/b?x=1") == {
-        "ok": True, "deleted": 1}
-    # Idempotent: lifting an already-lifted exemption is not an error.
-    assert (await tools.clear_exemption(app, instance="main", url="https://a/b?x=1"))["deleted"] == 0
-
-
-async def test_set_exemption_honours_the_shared_never_infinite_ceiling(tmp_path):
-    # The MCP door must not be able to write a protection the HTTP door refuses: an
-    # unbounded row would quietly retire a URL from curation forever (§7).
-    db = await _make_db(tmp_path)
-    await _known_instance(db)
-    app = _app(db)
-    now = tools._now_ms()
-    out = await tools.set_exemption(app, instance="main", url="https://a/", ttl_s=10**9)
-    assert out["exemption"]["until"] <= now + exemptions_api.MAX_MS + 5000
-    for bad in (0, -5, "600"):
-        with pytest.raises(tools.ToolError):
-            await tools.set_exemption(app, instance="main", url="https://a/", ttl_s=bad)
-
-
-async def test_set_exemption_reuses_the_url_and_instance_guards(tmp_path):
-    """Reused, not re-derived: a scheme-less url normalises to something no live tab can
-    equal, so the row would be a permanently invisible no-op that LOOKS active."""
-    db = await _make_db(tmp_path)
-    await _known_instance(db)
-    app = _app(db)
-    with pytest.raises(tools.ToolError) as ei:
-        await tools.set_exemption(app, instance="main", url="grafana.example.lc/d/1", ttl_s=60)
-    assert "http" in ei.value.message
-    with pytest.raises(tools.ToolError):
-        await tools.set_exemption(app, instance="typo", url="https://a/", ttl_s=60)
-
-
-async def test_exemption_writes_are_refused_while_stopped(tmp_path):
-    db = await _make_db(tmp_path)
-    await _known_instance(db)
-    app = _app(db)
-    await tools.pause(app)
-    for call in (
-        lambda: tools.set_exemption(app, instance="main", url="https://a/", ttl_s=60),
-        lambda: tools.clear_exemption(app, instance="main", url="https://a/"),
-    ):
-        with pytest.raises(tools.ToolError) as ei:
-            await call()
-        assert ei.value.code == "stopped"
-    # Reading is never gated — an agent must still be able to see what is protected.
-    assert (await tools.list_exemptions(app))["exemptions"] == []
-
-
-async def test_list_exemptions_can_be_scoped_to_one_instance(tmp_path):
-    db = await _make_db(tmp_path)
-    await _known_instance(db, "main")
-    await _known_instance(db, "media")
-    app = _app(db)
-    await tools.set_exemption(app, instance="main", url="https://a/", ttl_s=60)
-    await tools.set_exemption(app, instance="media", url="https://b/", ttl_s=60)
-    out = await tools.list_exemptions(app, instance="media")
-    assert [e["url"] for e in out["exemptions"]] == ["https://b/"]
-
-
 # --- page notes left with Tack (§16 item 26) ----------------------------------
 async def _note(db, url, created_at=1):
     return await db.write(lambda c: page_notes_db.insert_page_note(
@@ -3425,283 +2726,6 @@ async def test_list_and_mark_page_notes_round_trip(tmp_path):
     # A repeat (and an unknown id) changes nothing: done_at stays the first close.
     assert (await tools.mark_page_notes_done(app, ids=[first, 999]))["marked"] == 0
     assert (await tools.list_page_notes(app, include_done=True))["notes"][0]["done_at"] == done_at
-
-
-async def test_mark_page_notes_done_is_refused_while_stopped(tmp_path):
-    db = await _make_db(tmp_path)
-    app = _app(db)
-    note_id = await _note(db, "https://a.test/")
-    await tools.pause(app)
-    with pytest.raises(tools.ToolError) as ei:
-        await tools.mark_page_notes_done(app, ids=[note_id])
-    assert ei.value.code == "stopped"
-    # Reading is never gated.
-    assert (await tools.list_page_notes(app))["notes"][0]["done_at"] is None
-
-
-# --- open_tab lease ----------------------------------------------------------
-async def test_open_tab_lease_writes_an_exemption_the_pass_honours(tmp_path):
-    # Without it, a tab the agent opens for a task is fair game for the very next pass.
-    db = await _make_db(tmp_path)
-    await _known_instance(db)
-    reg = Registry()
-    cs, ws = _put_conn(reg, "main")
-    app = _app(db, reg)
-    out, _frame = await _run_with_response(
-        lambda: tools.open_tab(app, instance="main", url="https://task/", lease_ttl_s=900),
-        cs, ws, {"tabId": 7, "windowId": 1},
-    )
-    assert out["ok"] is True and out["lease"]["ok"] is True
-    rows = await db.read(lambda c: c.execute(
-        "SELECT instance_id, url, reason FROM exemptions").fetchall())
-    assert rows == [("main", "https://task/", "mcp_lease")]
-
-
-async def test_navigate_tab_carries_a_live_open_tab_lease_to_the_new_url(tmp_path):
-    """The pass matches a lease against the tab's LIVE url, so the agent's own navigation
-    must carry it along. The lease follows the tab, same deadline, and is reported in
-    ``open_tab``'s shape, with or without a wait."""
-    db = await _make_db(tmp_path)
-    await _known_instance(db)
-    reg = Registry()
-    cs, ws = _put_conn(reg, "main")
-    app = _app(db, reg)
-    opened, _ = await _run_with_response(
-        lambda: tools.open_tab(app, instance="main", url="https://task/", lease_ttl_s=900),
-        cs, ws, {"tabId": 7, "windowId": 1},
-    )
-    lease_out = opened["lease"]
-    out, _ = await _run_with_response(
-        lambda: tools.navigate_tab(app, instance="main", tab_id=7, url="https://task/step2"),
-        cs, ws, {"ok": True},
-    )
-    assert out == {"ok": True, "result": {"ok": True}, "lease": lease_out}
-    out, _ = await _run_with_response(
-        lambda: tools.navigate_tab(app, instance="main", tab_id=7, url="https://task/step3",
-                                   wait_until="load", timeout_ms=1000),
-        cs, ws, {"matched": True, "elapsedMs": 5},
-    )
-    assert out["lease"] == lease_out
-    rows = await db.read(lambda c: c.execute(
-        "SELECT url, until, reason FROM exemptions ORDER BY url").fetchall())
-    assert rows == [(u, lease_out["until"], "mcp_lease")
-                    for u in ("https://task/", "https://task/step2", "https://task/step3")]
-    # A tab open_tab never leased, and a lease that has run out, carry nothing.
-    expired = tools._now_ms() - 1
-    await db.write(lambda c: c.execute(
-        "UPDATE tab_leases SET until = ? WHERE instance_id = 'main' AND tab_id = 7", (expired,)))
-    for tab_id in (8, 7):
-        out, _ = await _run_with_response(
-            lambda: tools.navigate_tab(app, instance="main", tab_id=tab_id, url="https://x/"),
-            cs, ws, {"ok": True},
-        )
-        assert out == {"ok": True, "result": {"ok": True}}
-    assert await db.read(lambda c: c.execute(
-        "SELECT COUNT(*) FROM exemptions WHERE url = 'https://x/'").fetchone()) == (0,)
-
-
-async def test_a_leased_tab_the_pass_closed_answers_tab_reaped(tmp_path):
-    """#72: ``no_such_tab`` on a tab the agent leased hid the one cause it could have
-    prevented. A curator close in the journal turns it into its own code, reported the way
-    ``tab_discarded`` is (a ToolError code); every other ``no_such_tab`` stays as it was."""
-    from src.db.actions import insert_action
-
-    db = await _make_db(tmp_path)
-    await _known_instance(db)
-    reg = Registry()
-    cs, ws = _put_conn(reg, "main")
-    app = _app(db, reg)
-    await _run_with_response(
-        lambda: tools.open_tab(app, instance="main", url="https://task/", lease_ttl_s=900),
-        cs, ws, {"tabId": 7, "windowId": 1},
-    )
-    since = (await db.read(lambda c: get_tab_lease(c, "main", 7)))["since"]
-
-    async def _gone(tab_id):
-        start = len(ws.sent)
-        task = asyncio.create_task(tools.get_text(app, instance="main", tab_id=tab_id))
-        for _ in range(400):
-            if len(ws.sent) > start:
-                break
-            await asyncio.sleep(0.005)
-        resolve_response(cs, {"type": "response", "id": ws.sent[-1]["id"], "ok": False,
-                              "error": {"code": protocol.ERR_NO_SUCH_TAB, "message": "gone"}})
-        with pytest.raises(tools.ToolError) as ei:
-            await task
-        return ei.value.code
-
-    # Gone, and no pass closed it (a human did): the bare code.
-    assert await _gone(7) == protocol.ERR_NO_SUCH_TAB
-
-    def _close(ts, tab_id):
-        return lambda c: insert_action(c, ts=ts, kind="dedupe_close", status="done",
-                                       initiator="curator", instance_from="main", tab_id=tab_id)
-
-    # A close from before the lease belongs to an older tab that had the same id.
-    await db.write(_close(since - 1, 7))
-    assert await _gone(7) == protocol.ERR_NO_SUCH_TAB
-    await db.write(_close(since, 7))
-    assert await _gone(7) == "tab_reaped"
-    # The pass closing a tab nobody leased is no news to report.
-    await db.write(_close(since, 8))
-    assert await _gone(8) == protocol.ERR_NO_SUCH_TAB
-
-
-async def test_an_open_tab_lease_survives_a_service_restart(tmp_path):
-    """#72's per-tab lease lives in the database, not in process memory: a fresh app over
-    the same database file still carries it on navigation and still reads a reap."""
-    from src.db.actions import insert_action
-
-    db = await _make_db(tmp_path)
-    await _known_instance(db)
-    reg = Registry()
-    cs, ws = _put_conn(reg, "main")
-    opened, _ = await _run_with_response(
-        lambda: tools.open_tab(_app(db, reg), instance="main", url="https://task/",
-                               lease_ttl_s=900),
-        cs, ws, {"tabId": 7, "windowId": 1},
-    )
-    await db.close()
-
-    # The restart: a new Database and a new app object over the same file.
-    db2 = await _make_db(tmp_path)
-    app2 = _app(db2, Registry())
-    try:
-        held = await db2.read(lambda c: get_tab_lease(c, "main", 7))
-        assert held["until"] == opened["lease"]["until"]
-        assert await tools._carry_lease(app2, "main", 7, "https://task/step2") == {
-            "lease": opened["lease"]}
-        assert await tools._reaped(app2, "main", 7) is False
-        await db2.write(lambda c: insert_action(
-            c, ts=held["since"], kind="dedupe_close", status="done", initiator="curator",
-            instance_from="main", tab_id=7))
-        assert await tools._reaped(app2, "main", 7) is True
-    finally:
-        await db2.close()
-
-
-async def test_open_tab_without_lease_ttl_writes_nothing_and_reports_nothing(tmp_path):
-    db = await _make_db(tmp_path)
-    await _known_instance(db)
-    reg = Registry()
-    cs, ws = _put_conn(reg, "main")
-    out, _frame = await _run_with_response(
-        lambda: tools.open_tab(_app(db, reg), instance="main", url="https://task/"),
-        cs, ws, {"tabId": 7, "windowId": 1},
-    )
-    assert out == {"ok": True, "result": {"tabId": 7, "windowId": 1}}  # unchanged shape
-    assert await db.read(lambda c: c.execute("SELECT COUNT(*) FROM exemptions").fetchone()) == (0,)
-
-
-async def test_a_failed_lease_WRITE_is_REPORTED_and_never_fails_the_open(tmp_path):
-    """A RUNTIME write fault degrades softly — that half of the contract is right.
-
-    The tab IS open by the time the write runs, so turning the fault into a failed open
-    would report "nothing happened" about a tab that exists and invite the agent to open a
-    second one. Simulated with a ``db.write`` that raises, which is the real shape of the
-    failure (a degraded DB, a full disk) — NOT a bad argument, which is refused earlier and
-    never reaches here.
-    """
-    db = await _make_db(tmp_path)
-    await _known_instance(db)
-    reg = Registry()
-    cs, ws = _put_conn(reg, "main")
-    app = _app(db, reg)
-
-    async def _boom(_fn):
-        raise sqlite3.OperationalError("disk I/O error")
-
-    app.state.db = SimpleNamespace(read=db.read, write=_boom)
-    out, _frame = await _run_with_response(
-        lambda: tools.open_tab(app, instance="main", url="https://task/", lease_ttl_s=600),
-        cs, ws, {"tabId": 7, "windowId": 1},
-    )
-    assert out["ok"] is True and out["result"] == {"tabId": 7, "windowId": 1}
-    assert out["lease"] == {"ok": False, "error": "lease_write_failed",
-                            "message": "disk I/O error"}
-    assert await db.read(lambda c: c.execute("SELECT COUNT(*) FROM exemptions").fetchone()) == (0,)
-
-
-async def test_a_failed_per_tab_lease_row_is_reported_like_the_exemption_and_rolls_it_back(
-        tmp_path, monkeypatch):
-    """The #72 row rides the exemption's transaction: its fault is the same reported
-    ``lease_write_failed`` (never an exception out of an open that happened), and it takes
-    the exemption down with it, so no lease is half-held."""
-    db = await _make_db(tmp_path)
-    await _known_instance(db)
-    reg = Registry()
-    cs, ws = _put_conn(reg, "main")
-
-    def _boom(*_a):
-        raise sqlite3.OperationalError("disk I/O error")
-
-    monkeypatch.setattr(tools, "upsert_tab_lease", _boom)
-    out, _frame = await _run_with_response(
-        lambda: tools.open_tab(_app(db, reg), instance="main", url="https://task/",
-                               lease_ttl_s=600),
-        cs, ws, {"tabId": 7, "windowId": 1},
-    )
-    assert out["ok"] is True and out["result"] == {"tabId": 7, "windowId": 1}
-    assert out["lease"] == {"ok": False, "error": "lease_write_failed",
-                            "message": "disk I/O error"}
-    assert await db.read(lambda c: c.execute("SELECT COUNT(*) FROM exemptions").fetchone()) == (0,)
-    assert await db.read(lambda c: get_tab_lease(c, "main", 7)) is None
-
-
-async def test_an_INVALID_lease_argument_is_refused_before_the_tab_is_opened(tmp_path):
-    """A bad ``lease_ttl_s`` is a HARD refusal with NO frame sent — not a soft report.
-
-    ``ok: true`` with ``lease: {ok: false}`` for a value ``set_exemption`` refuses outright
-    makes the contract depend on which door the agent knocked at. And judging an argument
-    never required a tab to exist, so there is nothing to degrade around: refusing early
-    also leaves no orphan tab behind.
-
-    The code is asserted to be THE SAME one ``set_exemption`` produces for the identical
-    input, which is the actual property under test — a different-but-still-hard code would
-    leave the two doors disagreeing, just about a different thing.
-    """
-    db = await _make_db(tmp_path)
-    await _known_instance(db)
-    reg = Registry()
-    cs, ws = _put_conn(reg, "main")
-    for bad in (0, -1, "600"):
-        with pytest.raises(tools.ToolError) as door_a:
-            await tools.set_exemption(_app(db, reg), instance="main", url="https://task/",
-                                      ttl_s=bad)
-        with pytest.raises(tools.ToolError) as door_b:
-            await tools.open_tab(_app(db, reg), instance="main", url="https://task/",
-                                 lease_ttl_s=bad)
-        assert door_b.value.code == door_a.value.code == "invalid_request"
-    # A bad url is refused on the same path, and likewise before the browser is touched.
-    with pytest.raises(tools.ToolError) as exc:
-        await tools.open_tab(_app(db, reg), instance="main", url="grafana.example.lc/d/1",
-                             lease_ttl_s=600)
-    assert exc.value.code == "invalid_request"
-    assert ws.sent == []  # NOTHING went on the socket
-
-
-async def test_open_tab_lease_judges_the_INSTANCE_exactly_as_set_exemption_does(tmp_path):
-    """The instance is an ARGUMENT of the lease, and both doors onto ``exemptions`` must
-    judge it the same way.
-
-    If ``open_tab`` skipped the instance check, it could write a row for an instance
-    ``set_exemption`` refuses, a row the pass can never match (it matches on
-    ``instance_id``). The practical risk is small (a live socket implies an active row),
-    but two doors that disagree about who may be written for is how a rule gets quietly
-    weakened on one side.
-    """
-    db = await _make_db(tmp_path)
-    await _known_instance(db, "main")
-    reg = Registry()
-    _cs, ws = _put_conn(reg, "ghost")  # a socket, yet no row in `instances`
-    app = _app(db, reg)
-    with pytest.raises(tools.ToolError) as door_a:
-        await tools.set_exemption(app, instance="ghost", url="https://task/", ttl_s=600)
-    with pytest.raises(tools.ToolError) as door_b:
-        await tools.open_tab(app, instance="ghost", url="https://task/", lease_ttl_s=600)
-    assert door_b.value.code == door_a.value.code
-    assert ws.sent == []  # refused BEFORE the tab was opened, like every other lease argument
-    assert await db.read(lambda c: c.execute("SELECT COUNT(*) FROM exemptions").fetchone()) == (0,)
 
 
 # --- the capability report (§11/§12) -----------------------------------------

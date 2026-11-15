@@ -32,9 +32,8 @@ DEFAULT_BUSY_TIMEOUT_MS = 5000
 
 
 class Database:
-    def __init__(self, db_path: str, backup_dir: str, busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS):
+    def __init__(self, db_path: str, busy_timeout_ms: int = DEFAULT_BUSY_TIMEOUT_MS):
         self.db_path = db_path
-        self.backup_dir = backup_dir
         self._busy_timeout_ms = busy_timeout_ms
         # Single-worker executor => every write runs on the same thread, so the one
         # writer connection is only ever touched by that thread.
@@ -51,7 +50,7 @@ class Database:
         """Create the writer connection, enable WAL, then run migrations.
 
         A migration problem does NOT raise: it sets ``self.degraded`` and returns
-        the result so the app can still serve /healthz (and later /metrics).
+        the result so the app can still serve /healthz.
         """
         loop = asyncio.get_running_loop()
         await loop.run_in_executor(self._writer, self._connect_writer)
@@ -75,7 +74,7 @@ class Database:
 
     def _run_migrations(self) -> MigrationResult:
         assert self._conn is not None
-        return migrate(self._conn, self.db_path, self.backup_dir)
+        return migrate(self._conn)
 
     async def close(self) -> None:
         loop = asyncio.get_running_loop()

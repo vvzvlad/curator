@@ -38,7 +38,7 @@ def test_healthz_ok_even_when_degraded(tmp_path):
 def test_healthz_reports_the_build_revision_without_a_token(tmp_path):
     """The revision is readable with NO credential at all (acc: «доступно без токена»).
 
-    This is the whole point of putting it here rather than on /metrics or /admin: the
+    This is the whole point of putting it here rather than on /admin: the
     question "is this the new code?" is asked while something is already broken, and a
     diagnostic that first demands a token is one that does not get used. Reddens if the
     field is dropped, renamed, or moved behind an auth gate.

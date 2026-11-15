@@ -153,7 +153,6 @@ def test_wrong_protocol_version_rejected_and_recorded(tmp_path):
         assert _db_row(db_path, "SELECT reject_reason FROM instances WHERE id='i1'") == (
             "protocol",
         )
-        assert client.app.state.ext_rejections == 1
 
 
 def test_unknown_secret_rejected_unknown_instance(tmp_path):
@@ -168,7 +167,6 @@ def test_unknown_secret_rejected_unknown_instance(tmp_path):
             assert ack["ok"] is False
             assert ack["error"]["code"] == "unknown_instance"
         assert _db_row(db_path, "SELECT COUNT(*) FROM instances") == (0,)
-        assert client.app.state.ext_rejections == 1
 
 
 def test_oversized_secret_rejected_auth_no_row(tmp_path):
@@ -187,7 +185,7 @@ def test_oversized_secret_rejected_auth_no_row(tmp_path):
 
 
 def test_revoked_secret_rejected_revoked(tmp_path):
-    # A known-but-revoked instance => the client-facing 'revoked' verdict (§7), and the
+    # A known-but-revoked instance => the client-facing 'revoked' verdict (§6), and the
     # reject is recorded on that revoked row (which stays revoked).
     app = create_app(_settings(tmp_path))
     db_path = str(tmp_path / "curator.db")
@@ -342,7 +340,6 @@ def test_duplicate_instance_rejected_first_socket_survives(tmp_path):
                 with pytest.raises(WebSocketDisconnect):
                     _recv(ws2)
 
-            assert client.app.state.ext_rejections == 1
             # The first connection is untouched: same epoch, still connected.
             assert _db_row(
                 db_path, "SELECT connected, conn_epoch FROM instances WHERE id='i1'"
@@ -618,7 +615,7 @@ def test_enroll_wrong_protocol_version_touches_no_database(tmp_path):
 
     Every ``Database.read`` is a fresh sqlite connection on a thread of the shared pool, and
     this handler runs fully unauthenticated — so a read a hostile peer can trigger before
-    its code is checked is a lever on the curator pass, /api/state and /metrics alike.
+    its code is checked is a lever on every other reader alike.
     Fails if the window read moves ahead of the protocol check (the counter below goes
     to 1) or if a capacity pre-count is added (2).
     """
@@ -754,8 +751,6 @@ def test_preauth_ceiling_refuses_and_healthz_still_answers(tmp_path):
                     pass
             # The health endpoint keeps answering while the ceiling bites.
             assert client.get("/healthz").status_code == 200
-        # The refusal was counted.
-        assert client.app.state.ext_rejections == 1
 
 
 def test_silent_socket_quota_compresses_the_first_frame_deadline():

@@ -8,31 +8,24 @@
    Nothing here may reach the network: no @font-face, no CDN import, no url() image.
 
    KEEP IN SYNC — the `:root` and `@media (prefers-color-scheme: dark)` token blocks below
-   are the THIRD copy of one palette. The other two are:
-
-     * extension/pages/ui.css       (popup + options page)
-     * startpage/index.html <style> (the new-tab page; the ORIGINAL, where the contrast
-                                     derivation and the measured ratios are written out)
-
-   Any change to a token — value, name, or the contrast note above it — MUST be mirrored in
-   BOTH. The copies exist because the three surfaces cannot share a file: the startpage's
-   CSS is inline on purpose (so the built bundle stays pure JS), the extension pages are a
-   separate build context that ships inside the .crx, and this console is served by the
-   Python service off its own route under its own CSP. The same paired-marker convention is
-   used by extension/src/quicklinks.js <-> startpage/src/lib/adapters.js.
+   are a copy of one palette; the other copy is extension/pages/ui.css (popup + options
+   page). Any change to a token — value, name, or the contrast note above it — MUST be
+   mirrored there. The copies exist because the two surfaces cannot share a file: the
+   extension pages are a separate build context that ships inside the .crx, and this
+   console is served by the Python service off its own route under its own CSP.
 
    The contrast claim travels with the tokens: EVERY TEXT TOKEN CLEARS WCAG AA (4.5:1) on
    the real composited backdrop (card/chip/field over the gradient), in both themes. The
-   measured ratios and the derivation live in the startpage comment; the worst cases are
+   worst cases are
    light  text 12.9 · secondary 4.8 · muted 4.7 · accent 4.7 · red 4.8
    dark   text  8.3 · secondary 4.5 · muted 4.7 · accent 4.6 · red 5.0
    This page paints --sp-muted at 11-11.5px (the relative-time columns, the revision), which
    is where a grey that "looks fine" stops being readable — do not darken/lighten a token
-   here without re-measuring it there. A REVOKED row is dimmed with a token swap
+   without re-measuring it. A REVOKED row is dimmed with a token swap
    (--sp-muted), never with `opacity`: dimming multiplies a measured ratio by the alpha and
    would quietly drop those rows below AA. */
 
-/* --- tokens (copy of startpage/index.html) ---------------------------------- */
+/* --- tokens (copy of extension/pages/ui.css) -------------------------------- */
 :root {
   color-scheme: light dark;
 
@@ -63,10 +56,10 @@
   --sp-shadow: 0 1px 2px rgba(40, 30, 80, 0.06), 0 14px 30px -22px rgba(40, 30, 80, 0.5);
   --sp-shadow-soft: 0 1px 2px rgba(40, 30, 80, 0.07);
 
-  /* Status dots (§10): four distinguishable instance states + the pause.
-     --sp-red is NOT dot-only: it also paints .sp-fallback (error lines, "Куратор
-     на паузе") and the "невалидно" flag, so it is a TEXT token and carries the
-     4.5:1 duty the dots alone would not have imposed. */
+  /* Status dots: the instance state in the /admin console (.dot.ok / .warn / .grey).
+     --sp-red is NOT dot-only: it also paints the error lines (.alert, .inline-error)
+     and the revoke button, so it is a TEXT token and carries the 4.5:1 duty the dots
+     alone would not have imposed. */
   --sp-ok: #57b894;
   --sp-warn: #e8a13a;
   --sp-grey: #9aa0a6;
@@ -132,7 +125,7 @@
 
 /* `hidden` has to WIN. The UA stylesheet's `[hidden] { display: none }` is an ordinary
    rule, so ANY class here that sets `display` outranks it — and this page hides flex
-   containers (the two registration states, the MAIN revoke block). Without this the
+   containers (the two registration states). Without this the
    attribute silently did nothing and both states of the card were on screen at once. */
 [hidden] {
   display: none !important;
@@ -193,14 +186,6 @@ h1 {
   letter-spacing: 0.08em;
   text-transform: uppercase;
   color: var(--sp-secondary);
-}
-
-/* The instance id inside a card title (the MAIN revoke block names its target). */
-.card-title code {
-  font: 600 13px/1.2 var(--sp-mono);
-  letter-spacing: 0;
-  text-transform: none;
-  color: var(--sp-text);
 }
 
 .card-count {
@@ -324,18 +309,6 @@ h1 {
   font-size: 12.5px;
 }
 
-/* --- the MAIN revoke block -------------------------------------------------- */
-.card-revoke {
-  border-left: 3px solid var(--sp-red);
-}
-
-.revoke-row {
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  margin-top: 14px;
-}
-
 /* --- fleet table ------------------------------------------------------------ */
 /* `table-layout: fixed` + an explicit <colgroup>, and every column stated as a PERCENTAGE.
    Auto layout fed every spare pixel to the widest text column and left half a screen of air
@@ -399,8 +372,8 @@ h1 {
 
 /* A revoked row is quieter but stays legible: the whole row is repainted in --sp-muted (a
    token measured at 4.7:1) instead of being faded with `opacity`, which would multiply that
-   ratio by the alpha. The server returns these rows on purpose — a revoked MAIN waiting to
-   re-enrol has to be visible. */
+   ratio by the alpha. The server returns these rows on purpose — a revoked browser waiting
+   to re-enrol has to be visible. */
 .fleet tr.is-revoked td,
 .fleet tr.is-revoked .name {
   color: var(--sp-muted);
@@ -417,21 +390,10 @@ h1 {
   background: var(--sp-grey);
 }
 
-/* The same dictionary the startpage status bar uses: green = on the wire, amber = enrolled
-   but silent, grey = revoked. */
+/* green = on the wire, amber = enrolled but silent, grey = revoked. */
 .dot.ok { background: var(--sp-ok); }
 .dot.warn { background: var(--sp-warn); }
 .dot.grey { background: var(--sp-grey); }
-
-.tag {
-  margin-left: 9px;
-  padding: 2px 7px;
-  border-radius: 5px;
-  background: var(--sp-accent-soft);
-  color: var(--sp-accent);
-  font: 600 9px/1.4 var(--sp-font);
-  letter-spacing: 0.08em;
-}
 
 .gone {
   color: var(--sp-muted);

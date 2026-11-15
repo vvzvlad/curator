@@ -1,14 +1,13 @@
-"""The SHARED out-of-pass freshness mechanism (:mod:`src.api.freshness`, §6).
+"""The SHARED freshness mechanism (:mod:`src.api.freshness`, §6).
 
-The load-bearing property under test is a NEGATIVE one: an out-of-pass caller (restore,
-preview, reset) must never overwrite a ``pending_snapshot_id`` that somebody else — a
-curator pass above all — is waiting on. The channel matches snapshot ids EXACTLY, so an
-overwrite makes the instance's answer to the PASS be dropped and silently ejects it from
-that pass.
+The load-bearing property under test is a NEGATIVE one: a caller must never overwrite a
+``pending_snapshot_id`` that somebody else — the channel's post-hello request or a
+concurrent MCP read — is waiting on. The channel matches snapshot ids EXACTLY, so an
+overwrite makes the instance's answer to THAT request be dropped.
 
 The second property is the counterweight: a request that outlived its own timeout has
 been abandoned by its sender, so the slot MUST be reclaimable — otherwise one extension
-that never answers one request wedges every later restore/preview/reset.
+that never answers one request wedges every later MCP read of that instance.
 """
 
 import asyncio
@@ -33,12 +32,12 @@ def _settings(**over):
     """This file's settings, from the shared surface in ``tests/conftest.py``.
 
     No ``tmp_path``: nothing here builds an app — these tests call the functions
-    directly and open their own ``Database`` — so the factory leaves ``db_path`` /
-    ``backup_dir`` off entirely rather than inventing one.
+    directly and open their own ``Database`` — so the factory leaves ``db_path`` off
+    entirely rather than inventing one.
     """
     return make_settings(**{**{"snapshot_timeout_ms": 400}, **over})
 async def _make_db(tmp_path):
-    db = Database(str(tmp_path / "curator.db"), str(tmp_path / "backups"))
+    db = Database(str(tmp_path / "curator.db"))
     await db.open()
     assert not db.degraded
     return db
@@ -70,20 +69,20 @@ async def test_waits_for_a_live_pass_request_and_never_clobbers_it(tmp_path):
     await _insert_instance(db, "i1", session_id="s1", snapshot_at=0)  # stale mirror
     reg = Registry()
     cs, ws = _connect(reg)
-    # A curator pass has its own request in flight, sent just now.
+    # A foreign request is in flight, sent just now.
     cs.pending_snapshot_id = "pass-abc"
     cs.pending_sent_at = _now_ms()
 
     task = asyncio.create_task(ensure_fresh(reg, db, "i1", _settings(snapshot_timeout_ms=2000)))
     await asyncio.sleep(0.15)
-    # Mid-wait: the pass's id is untouched and NO competing request went out. Remove
-    # the guard and this is a `req-<uuid>` with a frame on the socket — the instance is
-    # ejected from the pass.
+    # Mid-wait: the foreign id is untouched and NO competing request went out. Remove
+    # the guard and this is a `req-<uuid>` with a frame on the socket — the foreign
+    # sender's answer is dropped.
     assert cs.pending_snapshot_id == "pass-abc"
     assert ws.sent == []
 
-    # The pass's own snapshot lands (its id answered => the instance stays IN the pass)
-    # and the refreshed mirror is what our caller wanted all along.
+    # The foreign snapshot lands (its id answered => its sender gets its answer) and the
+    # refreshed mirror is what our caller wanted all along.
     await _set_snapshot_at(db, "i1", _now_ms())
     fresh, reason, out = await task
     assert (fresh, reason) == (True, FRESH) and out is cs
@@ -92,9 +91,9 @@ async def test_waits_for_a_live_pass_request_and_never_clobbers_it(tmp_path):
 
 async def test_reclaims_a_request_that_outlived_its_own_timeout(tmp_path):
     # Counterweight: an id older than SNAPSHOT_TIMEOUT_MS has been given up on by its
-    # sender (a pass waits exactly that long in runner._await_ready), so claiming it
-    # ejects nobody. Without this, one unanswered request wedges the instance for every
-    # later restore / preview / reset until it reconnects.
+    # sender (ensure_fresh waits at most that long per round), so claiming it robs
+    # nobody. Without this, one unanswered request wedges the instance for every later
+    # MCP read until it reconnects.
     db = await _make_db(tmp_path)
     await _insert_instance(db, "i1", session_id="s1", snapshot_at=0)
     reg = Registry()
@@ -169,12 +168,11 @@ async def test_session_mismatch_is_never_fresh(tmp_path):
 
 
 async def test_the_reclaim_horizon_outlasts_a_pass_still_waiting(tmp_path):
-    """The reclaim margin, pinned. ``runner._request_all_snapshots`` stamps
-    ``pending_sent_at`` per instance INSIDE its send loop but ``runner._await_ready``
-    only starts its deadline AFTER that loop finishes — so the pass keeps waiting on the
-    FIRST instance until ``sent_at + timeout + <send fan-out>``. A 1× horizon could
-    therefore fire while the pass still considers itself waiting, which is precisely the
-    ejection this module exists to prevent, so the horizon is 2×.
+    """The reclaim margin, pinned. A sender stamps ``pending_sent_at`` BEFORE its own
+    wait starts, so it keeps waiting until ``sent_at + timeout + <the gap before its
+    wait>``. A 1× horizon could therefore fire while that sender still considers itself
+    waiting, which is precisely the clobbering this module exists to prevent, so the
+    horizon is 2×.
 
     Fails if ``_RECLAIM_AFTER_TIMEOUTS`` drops to 1: at 1.5× elapsed the slot would be
     claimed here instead of still being respected."""
@@ -183,8 +181,8 @@ async def test_the_reclaim_horizon_outlasts_a_pass_still_waiting(tmp_path):
     reg = Registry()
     cs, ws = _connect(reg)
     timeout_ms = 400
-    # 1.5 timeouts old: PAST 1×, so a 1× horizon would reclaim — but a pass whose send
-    # loop took a moment may still be waiting, so we must not.
+    # 1.5 timeouts old: PAST 1×, so a 1× horizon would reclaim — but a sender whose wait
+    # started a moment late may still be waiting, so we must not.
     cs.pending_snapshot_id = "pass-abc"
     cs.pending_sent_at = _now_ms() - int(timeout_ms * 1.5)
 
@@ -218,11 +216,10 @@ async def test_the_reclaim_horizon_outlasts_a_pass_still_waiting(tmp_path):
 async def test_budget_caps_the_total_wait(tmp_path):
     """``budget_ms`` bounds BOTH rounds, not each one.
 
-    Without it the worst case is ``(_RECLAIM_AFTER_TIMEOUTS + 1) ×`` the timeout — right
-    for restore (an honest refusal is worth the wait) and wrong for preview, which §8
-    lets mark an instance «не учтён» and move on. A rule edit runs the preview inline and
-    DELETE runs it twice, so an unbudgeted 3× per instance turns one button into a
-    reverse-proxy 504.
+    Without it the worst case is ``(_RECLAIM_AFTER_TIMEOUTS + 1) ×`` the timeout. The MCP
+    reads can answer with a stale mirror marked ``fresh: false``, so they pass
+    ``SNAPSHOT_TIMEOUT_MS`` as the budget: an unbudgeted 3× per instance would hold the
+    whole tool call on one slow browser.
     """
     db = await _make_db(tmp_path)
     await _insert_instance(db, "i1", session_id="s1", snapshot_at=0)

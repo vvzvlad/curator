@@ -7,8 +7,7 @@ an arbitrary later time is refused. The window IS the permission: there is no se
 approval step (§6), which is exactly why the window has to be short and its code fresh.
 
 The window is modelled as a deadline stored in the ``settings`` key/value table and
-compared against ``now`` AT READ TIME, NOT a background timer (the same pattern
-``curator_stopped_at`` in :mod:`src.curator.pause` uses for its flag). Comparing the
+compared against ``now`` AT READ TIME, NOT a background timer. Comparing the
 stored deadline to the caller's ``now`` makes a restart a no-op: the window stays open until its stored deadline and
 then reads closed, with no thread to keep alive.
 
@@ -54,10 +53,8 @@ ENROLL_WINDOW_MAX_MIN = 60
 
 
 def _to_int(raw) -> int | None:
-    """Decode a settings text value to int; absent/blank/garbage => ``None``.
-
-    Mirrors :func:`src.curator.pause._to_int` so an absent or cleared row reads back
-    as "no window", never as a spurious ``0`` deadline.
+    """Decode a settings text value to int; absent/blank/garbage => ``None``, so an
+    absent or cleared row reads back as "no window", never as a spurious ``0`` deadline.
     """
     if raw is None or raw == "":
         return None
@@ -155,9 +152,8 @@ def read_enroll_window(conn: sqlite3.Connection, *, now: int) -> EnrollWindowSta
 def close_enroll_window(conn: sqlite3.Connection) -> None:
     """Close the window NOW: clear both the deadline and the code.
 
-    Writes empty strings (which ``get_setting`` / ``_to_int`` read back as "not set"),
-    matching how :mod:`src.curator.pause` clears ``curator_stopped_at``. After this a
-    read returns a closed state with no code.
+    Writes empty strings (which ``get_setting`` / ``_to_int`` read back as "not set").
+    After this a read returns a closed state with no code.
     """
     set_setting(conn, ENROLL_WINDOW_UNTIL_KEY, "")
     set_setting(conn, ENROLL_WINDOW_CODE_KEY, "")

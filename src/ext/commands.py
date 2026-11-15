@@ -216,7 +216,7 @@ async def send_command(
     # no row.
     audit_id: int | None = None
     if command in _AUDITED_COMMANDS and db is not None:
-        # url_at_exec is NOT a §6 command param — the caller (a later MCP/pass phase)
+        # url_at_exec is NOT a §6 command param — the caller (the MCP layer)
         # passes `urlAtExec` in params when it knows the tab's URL, else it stays
         # NULL. The audit still records who/what/where via the other fields.
         audit_id = await db.write(

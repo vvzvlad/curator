@@ -6,10 +6,7 @@
 
 volumes:
   # ONE volume for all mutable state (project convention: "all mutable state goes
-  # under data/"). Inside it: the DB (/app/data/curator.db) and the nightly backup
-  # copies (/app/data/backups). What that costs, spelled out in deploy/DEPLOY.md §5:
-  # backups share free space with the DB — `curator-backup-stale` is the alert that
-  # says the nightly copy stopped landing.
+  # under data/"): the DB (/app/data/curator.db).
   curator:
 
 networks:
@@ -24,7 +21,7 @@ services:
     #
     # This file is a reference, not the deployed stack: the live container is
     # configured in Portainer, so an image change here must be repeated there.
-    image: gitea.vvzvlad.xyz/projects/tabscurator:develop
+    image: gitea.vvzvlad.xyz/projects/curator:develop
     container_name: curator
     restart: always
     # The app runs as non-root user `app` (uid 1000): the entrypoint starts as
@@ -40,20 +37,14 @@ services:
     volumes:
       - curator:/app/data              # all mutable state survives restart/update
     environment:
-      # Under enrollment (§13) there is NO shared /ext token: METRICS_TOKEN is read-only
-      # for /metrics; ADMIN_TOKEN opens /admin (enrollment), /api/* (human/agent caller)
-      # and /mcp. Both are REQUIRED — an empty value fails startup (§4). ADMIN_TOKEN must
-      # DIFFER from METRICS_TOKEN. Instances authenticate by a per-install secret entered
+      # Under enrollment (§13) there is NO shared /ext token: ADMIN_TOKEN opens /admin
+      # (enrollment) and /mcp; /api/* takes only an instance secret. REQUIRED — an empty
+      # value fails startup (§4). Instances authenticate by a per-install secret entered
       # during enrollment, not by any value set here.
-      METRICS_TOKEN: YYY
       ADMIN_TOKEN: ZZZ
       # Groq key for voice-note transcription (POST /api/transcribe). REQUIRED — an empty
       # value fails startup (§4).
       GROQ_API_KEY: XXX
-      # Backups live INSIDE the single volume, under the DB directory. They therefore
-      # share free space with the DB — `curator-backup-stale` is what tells you the
-      # nightly copy stopped landing (DEPLOY.md §5).
-      BACKUP_DIR: /app/data/backups
       TZ: Europe/Moscow
     networks:
       - docker_main_net
