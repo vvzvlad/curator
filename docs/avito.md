@@ -189,16 +189,8 @@ target_count?, focus?, timeout_ms?)` → `{ok, count, rounds, stopped, elapsed_m
 Посреди работы прилетает `no_such_tab` — пользователь закрыл вкладку, и всё состояние в
 `window.__*` пропало. Свою вкладку открывать через `open_tab` и не привязываться к чужим.
 
-Механизм разобран 19.08.2026 (на Ozon, но он общий — это поведение самого curator, не магазина):
-лизинг от `open_tab(lease_ttl_s=…)` защищает **адрес**, а не вкладку. Стоит увести её
-`navigate_tab`'ом на другой url — и строка исключения перестаёт совпадать с живым адресом,
-вкладка становится незащищённой, а очередной проход куратора её убирает. Умирает не сразу:
-сначала всё работает как ни в чём не бывало, потом любая верба отвечает `no_such_tab`. То же
-делает любой редирект, которого ты не просил. Лечение: не уходить с адреса лизинга либо после
-каждой навигации перечитывать живой url и перевыписывать защиту через `set_exemption`. И помнить,
-что `no_such_tab` сегодня одинаково значит «такого id не было», «человек закрыл вкладку» и
-«прибрал куратор» — различить нельзя
-([#72](https://gitea.vvzvlad.xyz/projects/tabscurator/issues/72)).
+`no_such_tab` одинаково значит «такого id не было» и «человек закрыл вкладку» — различить
+нельзя.
 
 Заодно у всех верб появился необязательный `expected_session` — страховка от работы не с той
 сессией браузера; `session_id` берётся из `list_instances` / `list_tabs`.
@@ -216,7 +208,7 @@ target_count?, focus?, timeout_ms?)` → `{ok, count, rounds, stopped, elapsed_m
 `navigate_tab(wait_until='selector', …, timeout_ms=45000)` вернул
 `{ok: true, matched: false, elapsed_ms: 30006}`. Потолок `EXECUTE_JS_MAX_TIMEOUT_MS` — 30 000 мс,
 всё, что больше, зажимается без единого слова в ответе; касается всех верб с `timeout_ms`
-([#71](https://gitea.vvzvlad.xyz/projects/tabscurator/issues/71)).
+([#71](https://gitea.vvzvlad.xyz/projects/curator/issues/71)).
 
 Живая иллюстрация — выкачка ленты чатов из №2: три вызова `scroll_until` подряд закрылись по
 `deadline` ровно на ~30 с (30 663 / 30 362 / 30 506 мс), и только четвёртый дошёл до
@@ -252,7 +244,7 @@ target_count?, focus?, timeout_ms?)` → `{ok, count, rounds, stopped, elapsed_m
 
 Видимая вкладка больше не нужна — всё делается в фоне (№2):
 
-1. `open_tab(url='https://www.avito.ru/profile/messenger', active=false, lease_ttl_s=1800)`;
+1. `open_tab(url='https://www.avito.ru/profile/messenger', active=false)`;
 2. `set_focus_emulation(enabled=true)` — вкладка становится «видимой», лента начинает грузиться
    сама;
 3. `scroll_until(count_selector='[data-marker="channels/channel"]', stable_rounds=5,
@@ -353,14 +345,12 @@ const sc = scrollers[scrollers.length - 1];         // самый внутрен
 ## Ишью в curator
 
 Общие для Авито и Ozon — это ишью самого curator, а не магазинов. Заведены 19.08.2026 в
-`projects/tabscurator` на gitea.vvzvlad.xyz:
+`projects/curator` на gitea.vvzvlad.xyz:
 
-- [#71](https://gitea.vvzvlad.xyz/projects/tabscurator/issues/71) — `timeout_ms` зажимается до
+- [#71](https://gitea.vvzvlad.xyz/projects/curator/issues/71) — `timeout_ms` зажимается до
   30 секунд молча;
-- [#72](https://gitea.vvzvlad.xyz/projects/tabscurator/issues/72) — `navigate_tab` уводит вкладку
-  из-под лизинга, смерть приходит как `no_such_tab`;
-- [#73](https://gitea.vvzvlad.xyz/projects/tabscurator/issues/73) — документация гонит за
+- [#73](https://gitea.vvzvlad.xyz/projects/curator/issues/73) — документация гонит за
   `focus_tab` с отбором экрана там, где хватает `set_focus_emulation`, и нигде не сказано, что та
   переключает `visibilityState`;
-- [#74](https://gitea.vvzvlad.xyz/projects/tabscurator/issues/74) — `scroll_until` не различает
+- [#74](https://gitea.vvzvlad.xyz/projects/curator/issues/74) — `scroll_until` не различает
   «кончилось» и «не сдвинулось».

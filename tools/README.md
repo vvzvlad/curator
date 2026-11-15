@@ -1,6 +1,6 @@
 # Instance generator (§13)
 
-`tools/instancegen` builds themed Brave instances under **enrollment** (§7/§13, issue
+`tools/instancegen` builds themed Brave instances under **enrollment** (§6/§13, issue
 #35). It is a two-step, **token-free** flow:
 
 1. **`bundle`** — build the ONE universal extension bundle the whole fleet loads. It is
@@ -55,7 +55,7 @@ make bundle OUT=dist
 .venv/bin/python -m tools.generate_instance bundle --out dist
 
 # 1a. Rebuild it after a code change — SAME dir, so the id (and every profile's
-#     storage) survives. `make dev-bundle` also rebuilds the startpage first.
+#     storage) survives.
 make dev-bundle OUT=dist
 #   …or the CLI directly:
 .venv/bin/python -m tools.generate_instance bundle --out dist --force
@@ -73,12 +73,12 @@ make instance INSTANCE_ID=main BUNDLE_DIR=dist \
 It is not the service-side name: the service has no display title at all (the column was
 dropped, §6), and the name it knows is the one typed in the extension settings. Two knobs
 that both look like "the name", so: `--title` is what the Dock shows, the extension's
-"Browser name" is what `/admin` and the rules show.
+"Browser name" is what `/admin` and `list_instances` show.
 
 Neither step prints an extension id, because nothing consumes one. All instances load
 the same shared bundle and therefore share one `chrome-extension://<id>` — Chromium's
 hash of that dir's absolute path — but no origin is checked anywhere: `/ext` does not vet
-`hello.origin` and `/api/*` CORS accepts any origin (`src/api/cors.py`).
+`hello.origin` and `/api/*` sends no CORS headers.
 
 ⚠️ **The SERVICE does not care about the id; the BROWSER does.** Moving or renaming a
 bundle a browser already loads gives it a new id, hence a new origin and an EMPTY
@@ -283,16 +283,16 @@ beside the two destinations before it starts (`--dry-run` lists them instead).
 ## Manual acceptance (needs a real browser + service — NOT covered by pytest)
 
 The pure core is unit-tested (`tests/test_instancegen.py`,
-`tests/test_enroll_metrics_and_bundle.py`). The operational acceptance below requires a
+`tests/test_bundle.py`). The operational acceptance below requires a
 live browser and service and must be run by hand:
 
 1. **New instance enrolls and connects.** Generate an instance, launch its `.app`, enter
    the address and a name, open a window on `/admin` and type its code — confirm the
-   settings page flips to «активен» and the instance appears in `GET /api/state` under
-   that name.
+   settings page flips to «активен» and the instance appears in `GET /admin/instances`
+   (and in MCP `list_instances`) under that name.
 1a. **A taken name is refused loudly.** Try to enrol a second instance under the name of a
-   LIVE one: the settings page must show «имя уже занято», the live instance must keep
-   working, and `curator_auth_rejections_total{reason="enroll_id_taken"}` must tick.
+   LIVE one: the settings page must show «имя уже занято», and the live instance must
+   keep working.
 2. **Two instances share one bundle.** Generate a second instance against the same
    `--bundle-dir` and confirm they share one `chrome-extension://<id>` origin for the
    curator extension. ⚠️ **Grepping for `--load-extension` no longer shows the answer**:
