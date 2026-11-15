@@ -9,13 +9,12 @@
 // Two invariants (§6, §12):
 //
 //   1. The volatile close_tab guards are RE-CHECKED AT THE EDGE, live, against
-//      chrome.tabs.get / chrome.windows.getLastFocused / the own activity map —
-//      never against the snapshot, which is already minutes old by command time
-//      (a 200-tab pass runs for minutes; in that window a background tab can
-//      start playing audio, get pinned, be re-viewed, or fall out of idle).
+//      chrome.tabs.get / chrome.windows.getLastFocused — never against the
+//      snapshot the caller decided on, which may be minutes old by command time
+//      (in that window a background tab can start playing audio or get pinned).
 //   2. open_tab / navigate_tab accept ONLY http/https, validated HERE at the
-//      edge — otherwise a caller could steer a tab to `data:`/`javascript:` via a
-//      rule's canonical_url, bypassing the entire gate built around execute_js.
+//      edge — otherwise a caller could steer a tab to `data:`/`javascript:`,
+//      bypassing the entire gate built around execute_js.
 //
 // The module uses the global `chrome` (like activity-map.js / snapshot.js) and
 // imports the activity map directly; both are overridable through `ctx` so the
@@ -28,7 +27,6 @@ import {
   CMD_CLOSE_TAB,
   CMD_GET_TAB,
   CMD_FOCUS_TAB,
-  CMD_FOCUS_WINDOW,
   CMD_NAVIGATE_TAB,
   CMD_DOWNLOAD_FILE,
   CMD_MERGE_WINDOWS,
@@ -134,8 +132,8 @@ function discardedFail(tab, tabId) {
 // `matchInWorld` are FIXED — committed here, known at build time, taking only a selector
 // or a substring — so there is nothing to reconstruct after the fact and they are NOT
 // behind that gate and write NO audit row. They are still subject to every other gate: the
-// session check above, the service-side pause/stop and revoke checks, and the http/https
-// edge guard on the target tab.
+// session check above, the service-side revoke check, and the http/https edge guard on the
+// target tab.
 
 // The body injected into the target world by execute_js.
 //
@@ -280,8 +278,8 @@ export function readTextInWorld(selector, maxBytes) {
 // The body injected by set_input. FIXED like readTextInWorld (§12): `selector` and `value`
 // are DATA — one goes to querySelector, the other to a value assignment — nothing is spliced
 // into an eval, so this verb needs no execute_js checkbox and writes no js_audit row. It is
-// still a MUTATION, which the SERVICE side gates behind the pause switch (see set_input in
-// tools.py); the extension applies the usual session + http/https edge guards.
+// still a MUTATION (it writes into the page as the user); the extension applies the usual
+// session + http/https edge guards.
 //
 // Returns a VALUE for every outcome (never a throw, same reason as readTextInWorld — a throw
 // is indistinguishable from a torn-down frame): `{badSelector, message}` for a selector that
@@ -346,8 +344,8 @@ export function setInputInWorld(selector, value) {
 
 // The body injected by click. FIXED like setInputInWorld (§12): `selector` is DATA handed to
 // querySelector, nothing is spliced into an eval, so this verb needs no execute_js checkbox and
-// writes no js_audit row. It is still a MUTATION, which the SERVICE side gates behind the pause
-// switch (see click in tools.py); the extension applies the usual session + http/https edge guards.
+// writes no js_audit row. It is still a MUTATION (it clicks the page as the user); the extension
+// applies the usual session + http/https edge guards.
 // It exists so a button can be pressed on a CSP-locked page (accounts.spotify.com forbids eval):
 // a chrome.scripting injection is not subject to the page's `script-src`, exactly like set_input.
 //
@@ -667,8 +665,6 @@ export async function dispatchCommand(frame, ctx = {}) {
         return Array.isArray(params.items) ? await getTabBulk(params) : await getTab(params);
       case CMD_FOCUS_TAB:
         return await focusTab(params);
-      case CMD_FOCUS_WINDOW:
-        return await focusWindow(params);
       case CMD_NAVIGATE_TAB:
         return await navigateTab(params, nowFn, sleep);
       // Download a url through the browser (chrome.downloads) in this instance's session. A FIXED
@@ -692,10 +688,10 @@ export async function dispatchCommand(frame, ctx = {}) {
       case CMD_GET_TEXT:
         return await getText(params);
       // set_input is FIXED-function too (selector + value are DATA), so no checkbox and no
-      // js_audit row — but it is a MUTATION, gated by the service-side pause switch.
+      // js_audit row — but it is a MUTATION: it writes into the page as the user.
       case CMD_SET_INPUT:
         return await setInput(params);
-      // click is a fixed-function MUTATION too: no checkbox/audit, pause-gated service-side.
+      // click is a fixed-function MUTATION too: no checkbox/audit.
       case CMD_CLICK:
         return await click(params);
       case CMD_WAIT_FOR:
@@ -758,19 +754,16 @@ export async function dispatchCommand(frame, ctx = {}) {
 
 // --- verbs ------------------------------------------------------------------
 
-// §9's window predicate, byte-for-byte the service's own (`_window_mergeable` in
-// src/curator/decide.py): type `normal` AND state NOT `fullscreen`. A popup/app/
+// §9's window predicate: type `normal` AND state NOT `fullscreen`. A popup/app/
 // devtools window and a fullscreen showcase "are neither folded NOR merged into".
 //
 // The fullscreen half is not a detail: on macOS a wall dashboard lives as a fullscreen
-// window on its own Space (§1). Letting it be a merge TARGET dumps every
+// window on its own Space. Letting it be a merge TARGET dumps every
 // other window's tabs into the showcase — and a window merge is explicitly NOT undoable
-// (§9), so there is nothing to restore the layout from. The same predicate keeps a
-// curator-opened copy (open_tab) out of that showcase.
+// (§9), so there is nothing to restore the layout from. The same predicate keeps a tab
+// open_tab creates (a relocate_tab copy among them) out of that showcase.
 //
-// A `maximized` window IS eligible: "не fullscreen" is the spec's wording and the
-// service's fork note says the same, so a tab step 4 may relocate never lives in a
-// window step 9 refuses to touch.
+// A `maximized` window IS eligible: "не fullscreen" is the spec's wording (§9).
 export function isMergeableWindow(w) {
   return (
     !!w && w.type === "normal" && w.state !== "fullscreen" && w.id !== undefined && w.id !== null
@@ -842,15 +835,15 @@ async function pickNormalWindowId() {
 
 // open_tab {url, pinned, active:false, seed_age_ms, seed_opened_ago_ms,
 // seed_age_unknown}. Validate the scheme at the edge, PICK THE WINDOW
-// DETERMINISTICALLY (§9), create the tab, then seed the activity map so the freshly
-// opened copy inherits the source's age rather than reading as brand-new. The seed
-// races onCreated, but the map's single mutation chain reconciles them.
+// DETERMINISTICALLY (§9), create the tab, then seed the activity map so a relocate_tab
+// copy inherits the source's age rather than reading as brand-new (no seed = now). The
+// seed races onCreated, but the map's single mutation chain reconciles them.
 //
 // The explicit windowId is the point (§9): a bare chrome.tabs.create lands in the
-// last-focused window, which may be a popup — the copy would then live where the
-// pass does not look and phase B would never finish. With ZERO normal windows (on
-// macOS the browser lives with none daily) we CREATE one unfocused instead of
-// failing: a failure would push the relocation to `deferred` and on to quarantine.
+// last-focused window, which may be a popup or a fullscreen showcase. With ZERO normal
+// windows (on macOS the browser lives with none daily) we CREATE one unfocused instead
+// of failing: a failure would refuse the open (and a relocation with it) only because
+// the browser has no window open.
 async function openTab(params, nowFn, map) {
   // Bulk: an `items` array is the LIST form — the extension loops it item by item
   // (native array forms are fail-fast and report nothing per element) and answers ONE
@@ -864,15 +857,15 @@ async function openTab(params, nowFn, map) {
   // "window as address": an explicit `windowId` names the destination. The CALLER
   // chose it (an agent addressing one window), so it is validated with the SAME §9
   // predicate merge_windows/move_tab use, and every miss is a loud refusal — never the
-  // auto-select path's "fall back to a window of our own". Without a `windowId` this is
-  // exactly today's behaviour: the curator's own pass never names a window, so its
-  // deterministic auto-select (and the vanished-window retry) is untouched.
+  // auto-select path's "fall back to a window of our own". Without a `windowId` the
+  // deterministic auto-select (and the vanished-window retry) applies — the path a
+  // relocate_tab copy takes, since it never names a window.
   const named = Number.isInteger(params.windowId);
   let windowId;
   if (named) {
     // Validate the NAMED window live: by command time it may be closed or have become a
-    // popup/fullscreen. `no_window` is in the service's _CLIENT_ERRORS set ("your picture
-    // is stale, refetch"), so it never lands the copy where the pass cannot see it.
+    // popup/fullscreen. `no_window` tells the caller its picture of the windows is stale,
+    // instead of landing the tab somewhere it did not ask for.
     const windows = await chrome.windows.getAll();
     const target = windows.find((w) => w.id === params.windowId);
     if (!isMergeableWindow(target)) {
@@ -890,10 +883,9 @@ async function openTab(params, nowFn, map) {
     // Chromium refuses tab edits mid-drag ("Tabs cannot be edited right now (user may
     // be dragging a tab)") — the SAME transient merge_windows classifies below. It is
     // NOT a vanished window, and answering it by opening a window would leave one
-    // stray background window per relocation, three per pass, with no self-healing (a
-    // one-tab window is never picked again, so the next open repeats it). An honest
-    // refusal is cheaper: phase A treats an open failure as "defer, never a strike —
-    // the tab retries next pass" (src/curator/phases.py), so nothing is quarantined.
+    // stray background window per attempt, with no self-healing (a one-tab window is
+    // never picked again, so the next open repeats it). An honest refusal is cheaper:
+    // the caller gets `busy_dragging` and simply tries again.
     if (/drag/i.test(msg)) {
       return fail(ERR_BUSY_DRAGGING, msg);
     }
@@ -919,7 +911,7 @@ async function openTab(params, nowFn, map) {
   return ok({ tabId: tab.id, windowId: tab.windowId });
 }
 
-// close_tab {tabId, expect:{url, notAudible, notPinned, minIdleMs}}. RE-CHECK the
+// close_tab {tabId, expect:{url, notAudible, notPinned}}. RE-CHECK the
 // volatile guards live (not by the stale snapshot). Any divergence => refuse.
 // Only when every guard still holds do we mark the curator cause (AWAITED, so the
 // mark is durably written before Chrome activates a neighbour) and remove.
@@ -947,7 +939,7 @@ async function closeTab(params, nowFn, map) {
   if (expect.notAudible && tab.audible) {
     return fail(ERR_PRECONDITION_FAILED, "tab became audible");
   }
-  // The owner pinned it — §8's single "do not touch" signal.
+  // The owner pinned it — the "do not touch" signal (§9).
   if (expect.notPinned && tab.pinned) {
     return fail(ERR_PRECONDITION_FAILED, "tab was pinned");
   }
@@ -957,17 +949,6 @@ async function closeTab(params, nowFn, map) {
   const focused = await chrome.windows.getLastFocused();
   if (tab.active && focused && focused.focused && focused.id === tab.windowId) {
     return fail(ERR_PRECONDITION_FAILED, "tab is active in the focused window");
-  }
-  // Idle age fell below the threshold (the owner re-viewed a tab that was idle at
-  // snapshot time). Checked against the OWN activity map. A missing record means
-  // we can no longer prove idleness => refuse conservatively.
-  if (typeof expect.minIdleMs === "number" && expect.minIdleMs > 0) {
-    const m = await map.readMap();
-    const rec = m.tabs && m.tabs[tabId];
-    const idleMs = rec ? nowFn() - rec.lastActive : -1;
-    if (idleMs < expect.minIdleMs) {
-      return fail(ERR_PRECONDITION_FAILED, "idle age below minIdleMs");
-    }
   }
 
   // All guards hold. Write the curator cause BEFORE removing and AWAIT it (§6):
@@ -1017,8 +998,8 @@ async function getTabBulk(params) {
 
 // focus_tab {tabId} -> activate the tab and focus its window. The resulting
 // onActivated stamp counting as activity is BY DESIGN: focus_tab exists to put a
-// tab in front of the human (the startpage "jump", §10), so it genuinely IS a
-// view — it should reset the idle clock.
+// tab in front of the human, so it genuinely IS a view — it should reset the idle
+// clock.
 async function focusTab(params) {
   let tab;
   try {
@@ -1031,33 +1012,15 @@ async function focusTab(params) {
   return ok({ ok: true });
 }
 
-// focus_window {windowId} -> raise the window to the foreground, changing NOTHING
-// inside it. Unlike focus_tab this NEVER touches a tab (no chrome.tabs.update): the
-// startpage "click a space" jump wants the browser in front without activating any
-// tab, so the window's own active tab and idle clocks stay exactly as they were. A
-// window that vanished between the mirror snapshot and the command is `no_window`,
-// which the service maps to a 409 refetch (§10) — the same "your picture is stale"
-// signal focus_tab's no_such_tab carries.
-async function focusWindow(params) {
-  try {
-    await chrome.windows.get(params.windowId);
-  } catch {
-    return fail(ERR_NO_WINDOW, `no such window: ${params.windowId}`);
-  }
-  await chrome.windows.update(params.windowId, { focused: true });
-  return ok({ ok: true });
-}
-
 // navigate_tab {tabId, url}. Validate the scheme at the edge (same anti-smuggle
 // rule as open_tab), then point the tab at the url.
 //
-// NOTE (§7/§5): the resulting onUpdated document-change stamps the tab's lastActive, so
-// a curator navigation refreshes the idle clock. This errs safe (a too-fresh tab is never
-// wrongly closed). curatorCause is per-window and cannot suppress one tab's navigation.
+// NOTE (§5): the resulting onUpdated document-change stamps the tab's lastActive, so a
+// navigation by command refreshes the tab's last_active_at. curatorCause is per-window and
+// cannot suppress one tab's navigation.
 //
 // `waitUntil` (§6, optional) reports when the page is actually there. The default
-// `'none'` is a single `tabs.update` and a bare `{ok:true}`, which the reset path
-// (src/api/rules.py) relies on.
+// `'none'` is a single `tabs.update` and a bare `{ok:true}`.
 //
 //   'none'     — return as soon as the update is issued.
 //   'load'     — poll until the tab reports `status === 'complete'`.
@@ -1442,8 +1405,8 @@ async function getText(params) {
 //
 // A FIXED injected function (setInputInWorld), so — like get_text — NO execute_js checkbox and
 // NO js_audit row: the parameters are DATA, not source. The http/https edge guard IS applied,
-// exactly as get_text/execute_js apply it. The MUTATION gate (pause/stop) lives on the SERVICE
-// side (see set_input in tools.py), which refuses before the frame is ever sent.
+// exactly as get_text/execute_js apply it. What sets it apart from get_text is that it is a
+// MUTATION: it writes into the page as the user.
 async function setInput(params) {
   let tab;
   try {
@@ -1502,8 +1465,8 @@ async function setInput(params) {
 //
 // A FIXED injected function (clickInWorld), so — like set_input — NO execute_js checkbox and NO
 // js_audit row: the selector is DATA, not source. The http/https edge guard IS applied, exactly as
-// set_input/execute_js apply it. The MUTATION gate (pause/stop) lives on the SERVICE side (see click
-// in tools.py), which refuses before the frame is ever sent. It exists to press buttons on CSP-locked
+// set_input/execute_js apply it. Like set_input it is a MUTATION (it clicks the page as the user).
+// It exists to press buttons on CSP-locked
 // pages (accounts.spotify.com forbids eval): a chrome.scripting injection bypasses the page's CSP.
 async function click(params) {
   let tab;
@@ -1841,7 +1804,7 @@ async function pollJob(params) {
 // merge_windows {windowIds?, targetWindowId?}. Move the source windows' tabs into
 // the target window. Mark BOTH the source and target windows BEFORE moving (a
 // move activates a neighbour in the emptied source and re-activates in the
-// target). Empty params = the manual "merge all" button (§9): every other normal
+// target). Empty params = "merge all" (§9): every other normal
 // window folds into the focused normal one, or — with nothing normal focused — into
 // the deterministic §9 window (see the target block below). A move rejected because
 // the user is dragging a tab surfaces as busy_dragging.
@@ -1851,8 +1814,8 @@ async function mergeWindows(params, nowFn, map) {
 
   const allWindows = await chrome.windows.getAll();
   // §9's mergeable set — the ONE predicate for BOTH roles (source and target):
-  // `isMergeableWindow` = normal && not fullscreen, the service's own
-  // `_window_mergeable`. getAll()/getLastFocused() also report popup/app windows and a
+  // `isMergeableWindow` = normal && not fullscreen. getAll()/getLastFocused() also
+  // report popup/app windows and a
   // fullscreen showcase; none of them may be folded, and none may be merged INTO.
   const mergeable = allWindows.filter(isMergeableWindow);
   const mergeableIds = new Set(mergeable.map((w) => w.id));
@@ -1872,11 +1835,11 @@ async function mergeWindows(params, nowFn, map) {
       : null;
 
   if (targetWindowId === undefined || targetWindowId === null) {
-    // Empty params = the manual "слить всё сейчас" button (§9). TWO criteria, in order:
+    // Empty params = "merge all" (§9). TWO criteria, in order:
     //
     //  1. The focused window IF it is mergeable, and that is not cosmetic. The edge
     //     re-check below refuses to move a window whose active tab is on screen, so a
-    //     focused window used as a SOURCE would simply be dropped — the button would
+    //     focused window used as a SOURCE would simply be dropped — "merge all" would
     //     leave unmerged exactly the window the human is looking at. As the TARGET it
     //     is never dropped: idle sources fold INTO the window in use. The mergeability
     //     test is what stops focus from smuggling a FULLSCREEN showcase in as the
@@ -1889,12 +1852,11 @@ async function mergeWindows(params, nowFn, map) {
     const focusedTargetId = onScreenId !== null && mergeableIds.has(onScreenId) ? onScreenId : null;
     targetWindowId = focusedTargetId ?? pickNormalWindow(mergeable, tabs);
   }
-  // VALIDATE the target, however it was chosen — including one the SERVICE named. It
-  // decided on the step-3 snapshot and a pass runs for minutes: by command time that
-  // window may be closed, or have become a popup/fullscreen. Without this check
-  // chrome.tabs.move throws and the command answers `internal`, which the service maps
-  // to 502 — while `no_window` is in its _CLIENT_ERRORS set (src/api/instances.py) and
-  // comes back as 409 + refetch, i.e. "your picture of the windows is stale, re-read it".
+  // VALIDATE the target, however it was chosen — including one the CALLER named. It
+  // decided on a snapshot that may be minutes old: by command time that window may be
+  // closed, or have become a popup/fullscreen. Without this check chrome.tabs.move throws
+  // and the command answers `internal` — while `no_window` tells the caller "your picture
+  // of the windows is stale, re-read it".
   if (
     targetWindowId === undefined ||
     targetWindowId === null ||
@@ -1905,19 +1867,18 @@ async function mergeWindows(params, nowFn, map) {
   if (!Array.isArray(windowIds)) {
     windowIds = mergeable.map((w) => w.id).filter((id) => id !== targetWindowId);
   } else {
-    // The mergeable filter applies to the SERVICE-SUPPLIED list too, not only to the
+    // The mergeable filter applies to the CALLER-SUPPLIED list too, not only to the
     // manual `{}` branch (§9 "Окна типа popup/devtools/app не сливаются"). Same reason
     // as the target validation above: the named window may be a popup or a fullscreen
     // showcase by the time the command lands.
     windowIds = windowIds.filter((id) => mergeableIds.has(id));
   }
 
-  // §9 edge re-check (parity with close_tab's `expect`): the merge was decided on the
-  // step-3 snapshot, so re-verify the VOLATILE guards against LIVE state before moving.
-  // A SOURCE window the owner returned to in the sub-second gap before step 9 — it has
-  // an audible tab, or its active tab is the one on screen — is dropped here and
-  // re-decided next pass ("пока с окном работают, оно не трогается", §9). The target is
-  // never dropped: idle sources fold INTO the window in use.
+  // §9 edge re-check (parity with close_tab's `expect`): the caller decided on a
+  // snapshot, so re-verify the VOLATILE guards against LIVE state before moving. A
+  // SOURCE window the owner is using — it has an audible tab, or its active tab is the
+  // one on screen — is dropped here and stays as it is (§9). The target is never
+  // dropped: the other sources fold INTO the window in use.
   //
   // fullscreen is NOT re-checked here: it is a STRUCTURAL disqualification handled by
   // `isMergeableWindow` above, which also bars it from being the TARGET (this filter
@@ -1962,7 +1923,7 @@ async function mergeWindows(params, nowFn, map) {
 }
 
 // move_tab {tabId, windowId, index?}. Move ONE tab to a window and position inside
-// THIS browser (cross-instance relocation is the open+close pair of §7). `index`
+// THIS browser (cross-instance relocation is relocate_tab's open+close pair, §11). `index`
 // defaults to -1, chrome's own "append to the end".
 //
 // §9's PINNED rule applies verbatim and is the reason this refusal has a code of its
@@ -2038,8 +1999,8 @@ async function extractTabToNewWindow(tab, nowFn, map) {
   // Restore the pre-move clock AND churn (§5): re-seed lastActive/openedAt from the
   // record read above so the extracted tab stays exactly as old as it was, and CARRY its
   // docChanges/lastDocKey/selfNavigating — the tab keeps its id across windows.create, so
-  // losing its self-navigation state would let its next doc change re-juvenate it (the
-  // next pass must not see it as freshly touched). A tab with no prior record has nothing
+  // losing its self-navigation state would let its next doc change re-juvenate it (its
+  // last_active_at must not read as freshly touched). A tab with no prior record has nothing
   // to preserve.
   if (rec) {
     const nowMs = nowFn();
@@ -2100,8 +2061,8 @@ async function moveTab(params, nowFn, map) {
   // The SAME eligibility predicate merge_windows applies to its target (§9): a
   // popup / devtools / app window and a fullscreen showcase are not places to drop a
   // tab into. Read LIVE, for merge_windows' reason — by command time the named
-  // window may be closed or have become a popup. `no_window` is in the service's
-  // _CLIENT_ERRORS set (src/api/instances.py), i.e. "your picture is stale, refetch".
+  // window may be closed or have become a popup. `no_window` tells the caller "your
+  // picture is stale, re-read it".
   const windows = await chrome.windows.getAll();
   const target = windows.find((w) => w.id === targetWindowId);
   if (!isMergeableWindow(target)) {
@@ -2119,7 +2080,7 @@ async function moveTab(params, nowFn, map) {
   // Both windows get reshuffled by the move (the source activates a neighbour, the
   // target re-activates), so BOTH are marked before it and the mark is AWAITED —
   // exactly as close_tab and merge_windows do. Without it the agent's move reads as
-  // "the human touched this tab" and resets the idle clock it was moved by.
+  // "the human touched this tab" and resets the tab's last_active_at.
   const marked = [...new Set([tab.windowId, targetWindowId])].filter(
     (id) => id !== undefined && id !== null,
   );
@@ -2163,18 +2124,13 @@ async function moveTab(params, nowFn, map) {
 // frame back. The per-item `expect` is the SAME guard set as the single form (§6):
 // today the pure bulk close sends none (behaves exactly like single close); only the
 // bulk RELOCATE close carries url/notAudible/notPinned per item. The volatile guards
-// are re-checked live against the ONE hoisted tab query / focus read / map read.
+// are re-checked live against the ONE hoisted tab query / focus read.
 async function closeTabBulk(params, nowFn, map) {
   const items = params.items;
   // ONE tab query (id -> live tab), ONE focused-window read — hoisted out of the loop.
   const allTabs = await chrome.tabs.query({});
   const tabById = new Map(allTabs.map((t) => [t.id, t]));
   const focused = await chrome.windows.getLastFocused();
-  // ONE map read, and only when an item actually needs the idle guard (none does today).
-  const needMap = items.some(
-    (it) => it && it.expect && typeof it.expect.minIdleMs === "number" && it.expect.minIdleMs > 0,
-  );
-  const mapSnapshot = needMap ? await map.readMap() : null;
 
   // Mark EVERY affected window ONCE before the loop (a close activates a neighbour in
   // each). Affected = windows of the items whose tab actually exists.
@@ -2216,14 +2172,6 @@ async function closeTabBulk(params, nowFn, map) {
     if (tab.active && focused && focused.focused && focused.id === tab.windowId) {
       results.push({ index, ok: false, tabId, error: ERR_PRECONDITION_FAILED, message: "active in focused window" });
       continue;
-    }
-    if (typeof expect.minIdleMs === "number" && expect.minIdleMs > 0) {
-      const rec = mapSnapshot && mapSnapshot.tabs ? mapSnapshot.tabs[tabId] : undefined;
-      const idleMs = rec ? nowFn() - rec.lastActive : -1;
-      if (idleMs < expect.minIdleMs) {
-        results.push({ index, ok: false, tabId, error: ERR_PRECONDITION_FAILED, message: "idle below minIdleMs" });
-        continue;
-      }
     }
     try {
       await chrome.tabs.remove(tabId);
@@ -2450,6 +2398,14 @@ async function executeJs(params) {
 // capture and the trace are lost, and a fresh verb re-attaches cleanly.
 const debuggerSessions = new Map();
 let transientSeq = 0;
+// False while the agent access switch is OFF (service-worker.js). A verb that was already running
+// when the switch flipped must not attach after detachAllDebuggers swept the tabs, or the "is
+// being debugged" bar would stay up with the agent off.
+let agentSwitchOn = true;
+
+export function setAgentSwitchOn(on) {
+  agentSwitchOn = on;
+}
 
 function transientOwner() {
   transientSeq += 1;
@@ -2460,6 +2416,7 @@ function transientOwner() {
 // once the session is attached and `owner` is in it, false when the attach failed (DevTools open on
 // the tab, or a foreign client holds it) or the session was dropped while it was being attached.
 async function acquireDebugger(tabId, owner) {
+  if (!agentSwitchOn) return false;
   let session = debuggerSessions.get(tabId);
   if (!session) {
     const created = { owners: new Set(), attaching: null };
@@ -2587,6 +2544,32 @@ export function handleDebuggerDetach(source) {
   }
 }
 
+// The agent access switch went OFF (service-worker.js): end every debugger session this worker
+// holds — focus emulation, network capture, viewport, trace and any transient owner — so the
+// browser's "is being debugged" bar goes away. Each tab's state is dropped the way onDetach drops
+// it (a stop_trace waiting on it fails at once), then the tab is detached. An attach still in
+// flight is waited for first, or it would land after the sweep and keep the bar up.
+export async function detachAllDebuggers() {
+  const sessions = [...debuggerSessions.entries()];
+  for (const [tabId] of sessions) handleDebuggerDetach({ tabId });
+  await Promise.all(
+    sessions.map(async ([tabId, session]) => {
+      if (session.attaching) {
+        try {
+          await session.attaching;
+        } catch {
+          return; // the attach failed: nothing is attached
+        }
+      }
+      try {
+        await chrome.debugger.detach({ tabId });
+      } catch {
+        // Already gone (tab closed, DevTools took it) — nothing left to undo.
+      }
+    }),
+  );
+}
+
 // Record one HTTP request event into the capture (§12). A request is keyed by its CDP requestId;
 // a redirect re-sends `requestWillBeSent` with the same id, so it keeps ONE record whose `url` is
 // the final address and whose `redirects` lists the earlier ones. Events for a request that
@@ -2700,6 +2683,7 @@ export function __resetDebuggerState() {
   wsCaptureTabs.clear();
   traceTabs.clear();
   transientSeq = 0;
+  agentSwitchOn = true;
 }
 
 // The JS & Debugger checkbox (ALLOW_EXECUTE_JS_KEY), read fresh on every gated verb.
@@ -3359,7 +3343,7 @@ async function stopTrace(params, nowFn, sleep) {
 //                   in the browser.
 //
 // Returns `{image, width, height, format}` where `image` is a `data:image/<fmt>;base64,…` URL. The
-// SERVICE side is where the pause gate and the byte-size cap live (see screenshot in tools.py); the
+// SERVICE side is where the byte-size cap lives (see screenshot in tools.py); the
 // extension applies the usual no_such_tab / tab_discarded / http-https edge guards.
 
 // Only the three formats both capture paths can emit; anything else falls back to webp (the small

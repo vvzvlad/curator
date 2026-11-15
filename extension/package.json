@@ -1,9 +1,9 @@
 {
-  "name": "tabscurator-extension",
+  "name": "curator-extension",
   "version": "0.3.0",
   "private": true,
   "type": "module",
-  "description": "Browser (MV3) side of tabscurator: activity map, tick, snapshot build, /ext connection.",
+  "description": "Browser (MV3) side of curator: activity map, tick, snapshot build, /ext connection.",
   "scripts": {
     "test": "vitest run"
   },

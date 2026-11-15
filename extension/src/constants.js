@@ -2,7 +2,8 @@
 //
 // These are constants of the EXTENSION, not ENV of the service — none of their
 // values is visible to the service and there is nothing to configure on its side
-// (§6 "Heartbeat и переподключение", "Куратор не сбрасывает себе часы").
+// (§6 "Heartbeat и переподключение", "Команды с обратной связью, но без событийного
+// потока").
 
 // The protocol version, compared for exact equality by the service (§6). A
 // mismatch is a hard reject, never a silent downgrade.
@@ -15,7 +16,7 @@ export const PROTOCOL_VERSION = 1;
 // unpacked (1 s) alarm minimums.
 export const TICK_MS = 60000;
 
-// The idle threshold window (minutes). Doc-change marks older than this are
+// The self-navigation window (minutes). Doc-change marks older than this are
 // dropped, both on write and during snapshot build; the self-navigation count is
 // taken over this window (§5).
 export const IDLE_MINUTES = 60;
@@ -28,9 +29,10 @@ export const IDLE_WINDOW_MS = IDLE_MINUTES * 60000;
 export const SELF_NAV_LIMIT = 10;
 export const DOC_CHANGES_RING = SELF_NAV_LIMIT + 1;
 
-// A curator close makes Chrome activate a neighbour; any onActivated in that
-// window within this window after the curator wrote its cause is NOT counted as
-// activity (§6 "Куратор не сбрасывает себе часы"). Extension constant, not ENV.
+// A close or move by command makes Chrome activate a neighbour; any onActivated in
+// that window within this window after the command wrote its cause is NOT counted as
+// activity (§6 "Команды с обратной связью, но без событийного потока"). Extension
+// constant, not ENV.
 export const CURATOR_CAUSE_WINDOW_MS = 2000;
 
 // Heartbeat interval the service uses; the "no ping for 2.5×" optimisation timer
@@ -45,7 +47,7 @@ export const MAP_KEY = "activityMap"; // chrome.storage.session — the activity
 export const SESSION_ID_KEY = "sessionId"; // chrome.storage.session — the epoch
 export const INSTALL_UUID_KEY = "installUuid"; // chrome.storage.local — survives sessions
 
-// --- Enrollment (§7) --------------------------------------------------------
+// --- Enrollment (§6) --------------------------------------------------------
 // The per-install SECRET (32 random bytes, stored as hex) lives ONLY in this
 // profile's chrome.storage.local — never in the bundle. The RAW secret hex goes on the
 // wire over TLS (enroll_request + every hello, as `secret`) and as the /api Bearer; the
@@ -56,9 +58,9 @@ export const INSTALL_UUID_KEY = "installUuid"; // chrome.storage.local — survi
 // connection.js), which is why the two keys are distinct.
 export const INSTANCE_SECRET_KEY = "instanceSecret"; // storage.local — the active secret (hex)
 export const INSTANCE_SECRET_PENDING_KEY = "instanceSecretPending"; // storage.local — re-enroll secret
-// The server-ASSIGNED instance id, learned from a successful hello_ack (the client does
-// not self-report its id, §2). Durable so the popup/startpage can name the
-// rule target + filter own tabs even while the MV3 worker is cold.
+// The server-ASSIGNED instance id, learned from enroll_accepted and every successful
+// hello_ack (the client does not self-report its id, §2). Nothing in the extension reads
+// it back today.
 export const INSTANCE_ID_KEY = "instanceId"; // storage.local — server-assigned id
 // Operator-entered settings. The address and the instance NAME are per-profile (a
 // universal build has no generator to stamp them). The enroll CODE is the ~10-min window
@@ -89,8 +91,8 @@ export const ENROLL_CODE_KEY = "enrollCode"; // storage.local — the window cod
 //   { requestPending: bool, approved: bool, quarantined: bool, lastVerdict: str|null }
 export const ENROLL_STATE_KEY = "enrollState"; // storage.local — durable enroll facts
 
-// The four enroll states getEnrollState resolves to (§7). Only these are authoritative
-// from the SW branch; actual connectivity stays with /api/state on the startpage.
+// The four enroll states getEnrollState resolves to (§6). Only these are authoritative
+// from the SW branch; live connectivity is the in-memory, ack-gated `connected`.
 // There is no `pending` state: an enroll_request is accepted or refused on the spot, and a
 // refusal leaves needs-enroll with its REASON surfaced.
 export const ENROLL_NEEDS = "needs-enroll"; // no secret yet, or the last attempt was refused
@@ -98,7 +100,7 @@ export const ENROLL_APPROVED = "approved"; // enrolled: the service assigned thi
 export const ENROLL_REVOKED = "revoked"; // server said `revoked` — secret wiped
 export const ENROLL_QUARANTINED = "quarantined"; // server said `unknown_instance` post-approval
 
-// hello_ack{ok:false}.error.code verdicts the client ACTS on (§7). Mirror the
+// hello_ack{ok:false}.error.code verdicts the client ACTS on (§6). Mirror the
 // service-side strings in src/ext/protocol.py (REJECT_REVOKED / REJECT_UNKNOWN).
 export const VERDICT_REVOKED = "revoked";
 export const VERDICT_UNKNOWN = "unknown_instance";
@@ -109,11 +111,15 @@ export const VERDICT_UNKNOWN = "unknown_instance";
 // execute_js/start_js AND the chrome.debugger (CDP) path (§12). The key keeps the name
 // `allowExecuteJs`: renaming it would reset every installed copy's checkbox to OFF.
 export const ALLOW_EXECUTE_JS_KEY = "allowExecuteJs";
+// The agent access switch at the top of the popup, in chrome.storage.local so it survives
+// a worker death and a browser restart. Unset means ON. `false` = no /ext socket at all
+// (the service sees this browser as disconnected) and no debugger session; page notes
+// keep working, they are sent by the owner, not the agent.
+export const AGENT_ENABLED_KEY = "agentEnabled";
 // The last known /ext connection facts (§6 `get_connection_state`), kept in
 // chrome.storage.session: an MV3 worker dies between events, so an in-memory-only
-// `lastSeenAt` would read as "never" on every cold start — the startpage would show
-// a healthy instance as never-connected. Session storage dies with the browser,
-// which is exactly the lifetime of these facts.
+// `lastSeenAt` would read as "never" on every cold start. Session storage dies with the
+// browser, which is exactly the lifetime of these facts.
 export const CONNECTION_STATE_KEY = "connectionState";
 
 // The reconnect alarm name.
@@ -127,15 +133,12 @@ export const CMD_OPEN_TAB = "open_tab";
 export const CMD_CLOSE_TAB = "close_tab";
 export const CMD_GET_TAB = "get_tab";
 export const CMD_FOCUS_TAB = "focus_tab";
-// Raise a window to the foreground by id, touching nothing inside it (§6).
-export const CMD_FOCUS_WINDOW = "focus_window";
 export const CMD_NAVIGATE_TAB = "navigate_tab";
 // Download a url THROUGH THE BROWSER (chrome.downloads) using the instance's session cookies —
 // which gets past the 403 / anti-bot a plain curl hits — and save it to the browser's download
 // dir, answering the on-disk path. FIXED-function like navigate_tab: `url` is DATA, never source
-// spliced into a page eval, so NO execute_js checkbox and NO js_audit row. It is still pause-gated
-// on the service side and carries the http/https edge guard, like every verb that reaches the
-// browser. The remote server cannot write the laptop's disk and bytes-over-MCP would bloat the
+// spliced into a page eval, so NO execute_js checkbox and NO js_audit row. It still carries the
+// http/https edge guard, like every verb that reaches a page. The remote server cannot write the laptop's disk and bytes-over-MCP would bloat the
 // agent's context, so chrome.downloads is the only mechanism that lands the file locally.
 export const CMD_DOWNLOAD_FILE = "download_file";
 export const CMD_MERGE_WINDOWS = "merge_windows";
@@ -147,16 +150,16 @@ export const CMD_EXECUTE_JS = "execute_js";
 // same §12 audit; runs in the page's default (MAIN) execution context only.
 export const CMD_EXECUTE_JS_DEBUGGER = "execute_js_debugger";
 // Move ONE tab to a window/position inside THIS browser. Relocation BETWEEN
-// browsers is an open+close pair (§7) — that works only because the instances are
-// separate processes; between the windows of one instance there was nothing at
-// all, though `chrome.tabs.move` has been in use here since merge_windows.
+// browsers is relocate_tab's open+close pair (§11) — that works only because the
+// instances are separate processes; between the windows of one instance the move is
+// `chrome.tabs.move`, the same call merge_windows uses.
 export const CMD_MOVE_TAB = "move_tab";
 // Read a page's text, and wait for a page condition. Both inject a FIXED function that
 // is committed into this bundle and known at build time — NOT arbitrary code — so
 // neither is gated by the execute_js checkbox and neither writes a js_audit row (§12's
 // argument is "усечённый код нереконструируем", and there is nothing to reconstruct
-// here). Every OTHER gate still applies: session check, the service-side pause/stop and
-// revoke checks, and the http/https edge guard on the target tab.
+// here). Every OTHER gate still applies: session check, the service-side revoke check,
+// and the http/https edge guard on the target tab.
 export const CMD_GET_TEXT = "get_text";
 export const CMD_WAIT_FOR = "wait_for";
 // Set the value of a controlled (React/Vue) input in ONE call: the NATIVE prototype value
@@ -165,13 +168,12 @@ export const CMD_WAIT_FOR = "wait_for";
 // FIXED-function like get_text/wait_for: `selector` and `value` are DATA — fed to
 // querySelector and to the value assignment, never source spliced into a page eval — so it
 // carries NO execute_js checkbox and writes NO js_audit row. But it is a MUTATION (it writes
-// into the page AS THE USER), so the SERVICE side gates it behind the pause/stop switch, exactly
-// like every verb that reaches the browser.
+// into the page AS THE USER), which is what sets it apart from get_text/wait_for.
 export const CMD_SET_INPUT = "set_input";
 // Fixed-function click twin of set_input: `selector` is DATA fed to querySelector (never source
 // spliced into a page eval), so it carries NO execute_js checkbox and writes NO js_audit row. It
-// IS a MUTATION (it clicks the page as the user), so the SERVICE side gates it behind the
-// pause/stop switch, exactly like set_input; the extension applies the same http/https edge guard.
+// IS a MUTATION (it clicks the page as the user), like set_input; the extension applies the same
+// http/https edge guard.
 // Works on CSP-locked pages (accounts.spotify.com forbids eval) because the click is a
 // chrome.scripting injection, which is not subject to the page's `script-src` — its whole reason.
 export const CMD_CLICK = "click";

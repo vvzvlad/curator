@@ -1,25 +1,23 @@
 {
   "manifest_version": 3,
-  "name": "Tabs Curator",
+  "name": "Curator",
   "//version": "This literal is the BASE, not what ships. `instancegen bundle` (make bundle / make dev-bundle) stamps the BUILT copy's manifest with `version` = <major>.<minor>.<commit-count>.<HHMM> — only the first two components are taken from here, the third is `git rev-list --count HEAD` and the fourth is the build's wall-clock hour and minute as one integer (20:58 -> 2058, 09:30 -> 930), which is what distinguishes two builds of the SAME commit. That is the ONE field the build stamps: NO `version_name` is written, on purpose. brave://extensions renders `version_name` when present, in the slot beside the extension NAME, and a long human-readable stamp there wrapped to two lines and truncated the name («Tabs Cura... 0.1.135 · edd7787 · 2026-08-07 20:58»); with no `version_name` the page falls back to `version`, exactly like every other extension's card. So the short sha, the `-dirty` flag and the full date stay OUT of the manifest — `make dev-bundle` prints them in the terminal, and that printed version is what you compare against the card to tell whether pressing «Обновить» actually picked up the build you just made. Do NOT bump this literal per build: the commit count already moves, and the repo's own extension/ is never written by the build. Bump it only to move the major/minor line. If git is unavailable the build degrades to copying this manifest verbatim, so an unstamped bundle shows exactly the version below.",
   "version": "0.3.0",
   "description": "Curator client: reports tab activity snapshots and executes curator commands (§5, §6).",
 
-  "//permissions": "`bookmarks` and `history` are READ-MOSTLY startpage permissions (§10): the newtab renders three columns — favourites (quick links + chrome.bookmarks), tabs, and history — and both are LOCAL sources, available on the very first paint with no network (offline-first). `bookmarks` is also written: the favourites column renames/removes/adds entries in place. They are NOT used by the service worker and nothing from them is ever reported to the curator service. `downloads` backs the `download_file` verb (§6): the service worker calls `chrome.downloads.download` to fetch a url in THIS instance's session and save it to the browser's download directory, then reads the finished record with `chrome.downloads.search`. Note for the operator: adding `bookmarks`/`history`/`downloads` WIDENS the install-time warning — Brave/Chrome now asks for «Читать и изменять закладки», «Читать историю просмотров» and «Manage your downloads» on top of the tab permissions. Removing `bookmarks`/`history` does not break the extension; the two columns just render empty (the adapters tolerate a missing API, see startpage/src/lib/adapters.js). Removing `downloads` disables `download_file` only. `offscreen` backs Tack voice notes (§16 item 26): the service worker opens a hidden extension document (pages/offscreen.html) that records the microphone with MediaRecorder, because the annotated page may be plain http and a service worker has no getUserMedia; it adds no install-time warning, and the microphone itself is asked for at first use (pages/mic.html), not here. Removing it disables the 🎤 button only.",
+  "//permissions": "`idle` is read by the activity tick (src/activity-map.js `chrome.idle.queryState`): a tab is stamped as viewed only while the OS is not idle, and that stamp is the `last_active_at` list_tabs reports. `debugger` is the chrome.debugger (CDP) path of the debugger verbs (§12), gated by the single JS & Debugger checkbox. `downloads` backs the `download_file` verb (§6): the service worker calls `chrome.downloads.download` to fetch a url in THIS instance's session and save it to the browser's download directory, then reads the finished record with `chrome.downloads.search`; `stop_trace` saves its trace the same way. Note for the operator: `downloads` WIDENS the install-time warning — Brave/Chrome asks for «Manage your downloads» on top of the tab permissions; removing it disables `download_file` and `stop_trace` only. `offscreen` backs Tack voice notes (§16 item 26): the service worker opens a hidden extension document (pages/offscreen.html) that records the microphone with MediaRecorder, because the annotated page may be plain http and a service worker has no getUserMedia; it adds no install-time warning, and the microphone itself is asked for at first use (pages/mic.html), not here. Removing it disables the 🎤 button only.",
   "permissions": [
     "tabs",
     "scripting",
     "alarms",
     "storage",
     "idle",
-    "bookmarks",
-    "history",
     "debugger",
     "downloads",
     "offscreen"
   ],
 
-  "//host_permissions": "ONLY <all_urls> now. The two per-host patterns (https://<host>/* and wss://<host>/*) are REMOVED: with enrollment (§7, issue #35) the build is UNIVERSAL — there is no generator to stamp a concrete <host> at package time, and the service address is an operator setting entered per profile. <all_urls> IS requested — SECURITY-SENSITIVE, deliberate — and now carries TWO paths, not one: (1) execute_js runs curator-supplied JS in the arbitrary http/https tabs this instance manages (§6), and (2) the startpage's fetch to the service /api/* is a cross-origin request whose CORS host-permission is <all_urls> (slice C / §12). Both are gated (execute_js by the per-copy options checkbox default OFF + the server kill-switch + commands.js's http/https-only edge guard; /api by a Bearer carrying the RAW per-install instance secret — option A, the server hashes it on receipt — over a wss:// address the client refuses to downgrade, src/service-address.js). A future tightening of <all_urls> to a fixed host list must therefore account for BOTH the execute_js origins AND the /api fetch host, or the startpage goes offline fleet-wide.",
+  "//host_permissions": "ONLY <all_urls>. The build is UNIVERSAL (§6): there is no generator to stamp a concrete <host> at package time, and the service address is an operator setting entered per profile. <all_urls> IS requested — SECURITY-SENSITIVE, deliberate — and carries TWO paths: (1) execute_js runs curator-supplied JS in the arbitrary http/https tabs this instance manages (§6), and (2) the service worker's fetch to the service /api/* (Tack page notes and voice transcription, §16 item 26) is a cross-origin request whose host permission is <all_urls>. Both are gated (execute_js by the per-copy options checkbox default OFF + commands.js's http/https-only edge guard; /api by a Bearer carrying the RAW per-install instance secret — the server hashes it on receipt — over a wss:// address the client refuses to downgrade, src/service-address.js). A future tightening of <all_urls> to a fixed host list must therefore account for BOTH the execute_js origins AND the /api fetch host, or page notes stop reaching the service.",
   "host_permissions": [
     "<all_urls>"
   ],
@@ -33,11 +31,6 @@
     "extension_pages": "script-src 'self'; object-src 'self'"
   },
 
-  "//chrome_url_overrides": "The newtab is the Vue 3 startpage built into startpage/ (offline-first quick links / search / jump / status bar, §10). All assets are local and the page runs under the extension_pages CSP `script-src 'self'` — the build uses base './' and precompiled SFCs (no runtime compiler), verified by the three §10 build gates.",
-  "chrome_url_overrides": {
-    "newtab": "startpage/index.html"
-  },
-
   "options_page": "pages/options.html",
 
   "//icons": "Rendered from icons/icon.svg (the source of truth) with `rsvg-convert -w N -h N`. Chrome does NOT accept SVG for extension icons, so the PNGs are the shipped artefact and the SVG is kept only to re-render them. The 16px toolbar size is what the design was chosen for: it carries three bars, the last one detached to the right — a tab that moved elsewhere. Anything with more than three shapes turned to mush at 16px (measured, not guessed).",
@@ -48,9 +41,9 @@
     "128": "icons/icon-128.png"
   },
 
-  "//action": "The toolbar popup is 'Rule from this tab' (§8, §10): one click to add a rule <origin>/* -> this instance with a server-side impact preview.",
+  "//action": "The toolbar popup holds the agent access switch (off: the /ext connection is closed and every debugger session detached; the badge reads OFF while it is off) and the «📌 Разметить страницу» page-notes button.",
   "action": {
-    "default_title": "Tabs Curator",
+    "default_title": "Curator",
     "default_popup": "pages/popup.html",
     "default_icon": {
       "16": "icons/icon-16.png",

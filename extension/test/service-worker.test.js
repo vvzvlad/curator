@@ -1,16 +1,15 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
-import { createChromeMock, FakeWebSocket } from "./chrome-mock.js";
+import { createChromeMock, FakeWebSocket, settle as drain } from "./chrome-mock.js";
 import { RECONNECT_ALARM, TICK_ALARM, CONNECTION_STATE_KEY } from "../src/constants.js";
-import { QUEUE_KEY } from "../src/quicklinks.js";
 
 // The service worker is an ENTRY module: importing it registers the chrome listeners
-// and runs its start-up work (alarms, socket, stranded-flush). So every test imports
-// it FRESH (vi.resetModules) against a fresh chrome mock + globals.
+// and runs its start-up work (alarms, socket). So every test imports it FRESH
+// (vi.resetModules) against a fresh chrome mock + globals.
 
 const CONFIG = { title: "Prox", serviceUrl: "wss://host.example/" };
 
 // An enrolled instance: a 32-byte secret in storage.local + the approved enroll fact.
-// The SW only opens a socket once there is something to say (§7), so socket-level tests
+// The SW only opens a socket once there is something to say (§6), so socket-level tests
 // seed this so the connection actually connects. serviceUrl comes from CONFIG (the
 // instance.json bootstrap fallback resolves the address).
 const SECRET_HEX = "01".repeat(32);
@@ -35,9 +34,6 @@ function routedFetch(routes = {}) {
     if (u.endsWith("instance.json")) {
       if (routes.instanceThrows) throw new Error("instance.json is not JSON");
       return { ok: true, json: async () => ({ ...CONFIG }) };
-    }
-    if (u.includes("/api/quick_links/ops")) {
-      return { ok: true, json: async () => ({ ok: true, quick_links: [] }) };
     }
     if (u.includes("/api/page_notes")) {
       return { ok: true, status: 201, text: async () => JSON.stringify({ id: 11 }) };
@@ -82,9 +78,8 @@ describe("alarm registration", () => {
     // The failure this guards: a self-navigating tab (§5, the Grafana playlist) wakes
     // the worker every ~35–55 s and it dies in between. chrome.alarms.create on an
     // EXISTING alarm restarts its period, so every cold start pushes the next fire a
-    // full 60 s out and the tick never happens — the watched tab ages unrecorded and
-    // the opportunistic quick-links flush starves. Drop the alarms.get check and
-    // `_created` is non-empty here.
+    // full 60 s out and the tick never happens — the watched tab ages unrecorded. Drop
+    // the alarms.get check and `_created` is non-empty here.
     // The seeded objects carry a marker: `_created` being empty is a NEGATIVE assertion
     // that would also hold if ensureAlarms never ran, so the surviving marker is the
     // positive half — it proves the registration path executed and chose to leave the
@@ -180,9 +175,8 @@ describe("get_connection_state (§6)", () => {
 
   it("persists a sighting from a NON-ack frame too (a ping after the ack)", async () => {
     // Persisting only inside the hello_ack branch throws away everything the worker saw
-    // afterwards: it dies, comes back, and reports the ack-time lastSeenAt — the status
-    // bar's "закрыт N назад" is then wrong by the whole interval since the ack (§10
-    // tells "closed" from "stale" by exactly that number).
+    // afterwards: it dies, comes back, and reports the ack-time lastSeenAt — and
+    // get_connection_state's lastSeenAt is then wrong by the whole interval since the ack.
     const { mod } = await loadServiceWorker();
     mod.connection.ws._open();
     mod.connection.ws._serverSend({ type: "hello_ack", ok: true });
@@ -200,10 +194,10 @@ describe("get_connection_state (§6)", () => {
     expect(persisted.lastSeenAt).toBeGreaterThan(atAck);
   });
 
-  it("does NOT write storage on `command` frames (the hot path of a 200-tab pass)", async () => {
+  it("does NOT write storage on `command` frames (the hot path of a bulk verb)", async () => {
     // A storage write in front of every command dispatch buys nothing: the 15 s ping
-    // keeps the persisted value fresh right through the pass, to well within the second
-    // §10 needs. In-memory lastSeenAt still moves for every frame.
+    // keeps the persisted value fresh right through a burst of commands. In-memory
+    // lastSeenAt still moves for every frame.
     const { mod } = await loadServiceWorker();
     mod.connection.ws._open();
     mod.connection.ws._serverSend({ type: "hello_ack", ok: true });
@@ -246,48 +240,18 @@ describe("get_connection_state (§6)", () => {
   });
 });
 
-// --- §7 enrollment message channel (get_credential / submit / enrollState) ---
-describe("enrollment message channel (§7)", () => {
+// --- §6 enrollment message channel (submit / enrollState) --------------------
+describe("enrollment message channel (§6)", () => {
   function ask(message) {
     const listener = chrome.runtime.onMessage.listeners[0];
     return new Promise((resolve) => listener(message, {}, resolve));
   }
-
-  it("get_credential returns the address + the RAW instance secret (slice C / option A Bearer)", async () => {
-    await loadServiceWorker();
-    const cred = await ask({ type: "get_credential" });
-    // Address falls back to the instance.json bootstrap serviceUrl; the Bearer is the RAW
-    // seeded secret — the server hashes it on receipt (option A), the client never does.
-    expect(cred.serviceUrl).toBe("wss://host.example/");
-    expect(cred.secret).toBe(SECRET_HEX);
-    expect(cred.addressError).toBe(null);
-  });
-
-  it("get_credential reports a REFUSED address as addressError, not as an absent one", async () => {
-    // The TLS gate resolves a refused address to null. Without this field the popup — the
-    // only consumer that had not been fixed — printed "no service address is configured"
-    // over an address the operator HAD typed. Reddens if the field is dropped again.
-    await loadServiceWorker({ seedLocal: { serviceAddress: "ws://not-loopback.example" } });
-    const cred = await ask({ type: "get_credential" });
-    expect(cred.serviceUrl).toBe(null);
-    expect(cred.addressError).toBe("insecure");
-  });
 
   it("get_connection_state carries the durable enrollState (approved when seeded)", async () => {
     await loadServiceWorker();
     const st = await ask({ type: "get_connection_state" });
     expect(st.enrollState).toBe("approved");
     expect(st.hasAddress).toBe(true);
-  });
-
-  it("get_identity returns the server-assigned id from storage, and nothing else", async () => {
-    // No `title` companion: the id IS the name (§6). The locally-typed name is what this
-    // browser WANTS to be called and is deliberately not reported as identity — nothing
-    // has agreed to it until an enrolment succeeds, at which point it IS the id.
-    await loadServiceWorker({ seedLocal: { instanceId: "srv-9", browserName: "lab" } });
-    const id = await ask({ type: "get_identity" });
-    expect(id.instanceId).toBe("srv-9");
-    expect(id.title).toBeUndefined();
   });
 
   it("submit_enrollment marks the request pending and acks ok", async () => {
@@ -313,16 +277,6 @@ describe("Tack page requests: routed by sender", () => {
     const async = listener(message, sender, reply);
     return { async, answered };
   }
-
-  it("a website frame never gets the credential", async () => {
-    await loadServiceWorker();
-    const { async } = send({ type: "get_credential" }, PAGE);
-    expect(async).toBe(false); // not handled: the relay can never route this
-    // Positive control: the same message from an extension page IS answered.
-    const ok = send({ type: "get_credential" }, POPUP);
-    expect(ok.async).toBe(true);
-    expect((await ok.answered).secret).toBe(SECRET_HEX);
-  });
 
   it("tack_send from a website frame posts the notes with the instance Bearer", async () => {
     const { fetchCalls } = await loadServiceWorker();
@@ -361,9 +315,126 @@ describe("Tack page requests: routed by sender", () => {
   });
 });
 
-// --- instance.json is OPTIONAL now (§7); floating promises stay guarded ------
+// --- the agent access switch (popup) -----------------------------------------
+describe("agent access switch", () => {
+  const PAGE = { tab: { id: 3 }, url: "http://localhost:5299/", id: "mock-id" };
+  const POPUP = { url: "chrome-extension://mock-id/pages/popup.html", id: "mock-id" };
+  function ask(message, sender = POPUP) {
+    const listener = chrome.runtime.onMessage.listeners[0];
+    return new Promise((resolve) => listener(message, sender, resolve));
+  }
+
+  // Every socket the worker constructs, so "no reconnect" is a count that stays put.
+  function countingSockets() {
+    const made = [];
+    class CountingWS extends FakeWebSocket {
+      constructor(url) {
+        super(url);
+        made.push(this);
+      }
+    }
+    return { made, CountingWS };
+  }
+
+  function command(conn, id, name, params) {
+    conn.ws._serverSend({ type: "command", id, sessionId: conn.sessionId, command: name, params });
+  }
+
+  it("off closes the socket, detaches every debugger session and no reconnect path reopens it", async () => {
+    const { made, CountingWS } = countingSockets();
+    const { mod } = await loadServiceWorker({
+      seedLocal: { allowExecuteJs: true },
+      WebSocketImpl: CountingWS,
+    });
+    const conn = mod.connection;
+    conn.ws._open();
+    conn.ws._serverSend({ type: "hello_ack", ok: true });
+    await drain();
+    // Two held debugger sessions on two tabs, started over the socket the way the service
+    // starts them.
+    chrome.__state.tabs.push({ id: 5, url: "https://a.example/" }, { id: 6, url: "https://b.example/" });
+    command(conn, "f", "set_focus_emulation", { tabId: 5, enabled: true });
+    command(conn, "w", "start_ws_capture", { tabId: 6 });
+    await drain();
+    expect([...chrome.debugger._attached].sort()).toEqual([5, 6]); // positive control
+    const live = conn.ws;
+
+    expect(await ask({ type: "set_agent_enabled", enabled: false })).toEqual({ ok: true, enabled: false });
+
+    expect(live.readyState).toBe(3); // CLOSED
+    expect(conn.ws).toBe(null);
+    expect(chrome.debugger._attached.size).toBe(0); // the "is being debugged" bar is gone
+    expect(chrome.action._badgeText).toBe("OFF");
+    expect((await ask({ type: "get_connection_state" })).connected).toBe(false);
+    // Neither the reconnect alarm nor a forced reconnect (what enroll verdicts use) dials.
+    const dialled = made.length;
+    chrome.alarms.onAlarm._emit({ name: RECONNECT_ALARM });
+    await drain();
+    await conn._forceReconnect();
+    expect(made.length).toBe(dialled);
+    expect(conn.ws).toBe(null);
+  });
+
+  it("on reconnects at once and clears the badge", async () => {
+    const { made, CountingWS } = countingSockets();
+    const { mod } = await loadServiceWorker({
+      seedLocal: { agentEnabled: false },
+      WebSocketImpl: CountingWS,
+    });
+    expect(made).toHaveLength(0);
+
+    expect(await ask({ type: "set_agent_enabled", enabled: true })).toEqual({ ok: true, enabled: true });
+
+    expect(made).toHaveLength(1);
+    expect(mod.connection.ws).toBe(made[0]);
+    expect(chrome.action._badgeText).toBe("");
+    expect(await ask({ type: "get_agent_enabled" })).toEqual({ enabled: true });
+  });
+
+  it("off survives a worker restart: the cold worker stays off, alarm included", async () => {
+    await loadServiceWorker();
+    await ask({ type: "set_agent_enabled", enabled: false });
+    const carried = { ...chrome.storage.local.data };
+
+    const { made, CountingWS } = countingSockets();
+    const { mod } = await loadServiceWorker({ seedLocal: carried, WebSocketImpl: CountingWS });
+    chrome.alarms.onAlarm._emit({ name: RECONNECT_ALARM });
+    await drain();
+
+    expect(made).toHaveLength(0);
+    expect(mod.connection.ws).toBe(null);
+    expect(chrome.action._badgeText).toBe("OFF");
+    expect(await ask({ type: "get_agent_enabled" })).toEqual({ enabled: false });
+  });
+
+  it("an untouched profile is on", async () => {
+    const { mod } = await loadServiceWorker();
+    expect(mod.connection.ws).not.toBe(null);
+    expect(await ask({ type: "get_agent_enabled" })).toEqual({ enabled: true });
+    expect(chrome.action._badgeText).toBe("");
+  });
+
+  it("page notes keep working while the agent is off", async () => {
+    const { mod, fetchCalls } = await loadServiceWorker({ seedLocal: { agentEnabled: false } });
+    expect(mod.connection.ws).toBe(null);
+    const msg = { type: "tack_send", url: "http://localhost:5299/", title: "T", md: "# n", count: 1 };
+    expect(await ask(msg, PAGE)).toEqual({ ok: true, id: 11 });
+    expect(fetchCalls.some((c) => c.url === "https://host.example/api/page_notes")).toBe(true);
+  });
+
+  it("a website frame cannot flip the switch", async () => {
+    const { mod } = await loadServiceWorker();
+    const listener = chrome.runtime.onMessage.listeners[0];
+    expect(listener({ type: "set_agent_enabled", enabled: false }, PAGE, () => {})).toBe(false);
+    await drain();
+    expect(mod.connection.ws).not.toBe(null);
+    expect((await chrome.storage.local.get("agentEnabled")).agentEnabled).toBeUndefined();
+  });
+});
+
+// --- instance.json is OPTIONAL now (§6); floating promises stay guarded ------
 describe("start-up robustness", () => {
-  it("a broken/absent instance.json does NOT crash the worker (it is optional now, §7)", async () => {
+  it("a broken/absent instance.json does NOT crash the worker (it is optional now, §6)", async () => {
     // Enrolled via storage.local, so the address falls back to nothing when
     // instance.json throws — the SW must tolerate it (no ensureSocket-failed spam) and
     // still register its message channel.
@@ -393,29 +464,5 @@ describe("start-up robustness", () => {
     await settle(4);
     const logged = errorSpy.mock.calls.map((c) => String(c[0]));
     expect(logged.some((m) => m.includes("ensureSocket failed"))).toBe(true);
-  });
-});
-
-// --- §10: a stranded claimed batch is revived on worker start ----------------
-describe("quick-links queue revival on start (§10)", () => {
-  it("re-sends a claimed batch left by a dead worker, under its ORIGINAL key", async () => {
-    const { fetchCalls } = await loadServiceWorker({
-      seedLocal: {
-        [QUEUE_KEY]: {
-          ops: [],
-          claimed: { ops: [{ op: "add", url: "https://stranded" }], key: "key-from-dead-worker" },
-        },
-      },
-    });
-
-    const post = fetchCalls.find((c) => c.url.includes("/api/quick_links/ops"));
-    expect(post).toBeDefined(); // nothing else would ever resend it
-    expect(post.opts.headers["Idempotency-Key"]).toBe("key-from-dead-worker");
-    expect(JSON.parse(post.opts.body)).toEqual([{ op: "add", url: "https://stranded" }]);
-  });
-
-  it("an empty queue posts nothing on start", async () => {
-    const { fetchCalls } = await loadServiceWorker();
-    expect(fetchCalls.some((c) => c.url.includes("/api/quick_links/ops"))).toBe(false);
   });
 });

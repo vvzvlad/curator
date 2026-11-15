@@ -5,7 +5,7 @@
 //
 // The page shares that window, so only the four Tack types pass, each rebuilt into a fixed
 // service-worker message: nothing the page posts can name another worker message (such as
-// get_credential), and the worker serves this frame tack_* types only (tack-bridge.js).
+// set_agent_enabled), and the worker serves this frame tack_* types only (tack-bridge.js).
 //
 // Injected again on every «Разметить страницу», so a second copy replaces the first
 // listener instead of adding one. A copy left behind by a reloaded extension has lost its

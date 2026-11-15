@@ -21,9 +21,6 @@ brave-window-mcp/
 
 # Node / extension toolchain
 extension/node_modules/
-# Startpage (Vue 3 + Vite) toolchain — the BUILT output ships in extension/startpage
-startpage/node_modules/
-startpage/dist/
 # A stray instance.json is dev cruft under enrollment (config is entered per profile in
 # the extension UI, §13) — never commit one.
 extension/instance.json

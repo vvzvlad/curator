@@ -30,9 +30,9 @@ function env(over = {}) {
 
 describe("isContentScript: who may send tack_* page requests", () => {
   const base = "chrome-extension://abc/";
-  it("a website frame is one; the startpage tab and the popup are not", () => {
+  it("a website frame is one; the options tab and the popup are not", () => {
     expect(isContentScript({ tab: { id: 1 }, url: "http://localhost:5299/" }, base)).toBe(true);
-    expect(isContentScript({ tab: { id: 1 }, url: base + "startpage/index.html" }, base)).toBe(false);
+    expect(isContentScript({ tab: { id: 1 }, url: base + "pages/options.html" }, base)).toBe(false);
     expect(isContentScript({ url: base + "pages/popup.html" }, base)).toBe(false);
   });
 });

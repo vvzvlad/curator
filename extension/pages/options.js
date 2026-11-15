@@ -1,14 +1,14 @@
-// Options page logic (§7, §12): the enrollment settings + the JS & Debugger opt-in.
+// Options page logic (§6, §12): the enrollment settings + the JS & Debugger opt-in.
 //
 // Every setting lives in chrome.storage.local (per-profile, NEVER in the bundle):
 //   allowExecuteJs — the single JS & Debugger gate (§12), default OFF: it gates both
 //     execute_js/start_js and the chrome.debugger (CDP) path; renaming the key would
 //     reset every copy to OFF
-//   serviceAddress — the wss/ws service URL (§7)
+//   serviceAddress — the wss/ws service URL (§6)
 //   browserName    — the name this browser enrols under; it BECOMES the instance id
 //   enrollCode     — the ~10-min window code, submitted once to enroll
 // The enroll state is fetched from the SW's get_connection_state (durable-fact derived,
-// §7). Kept in an external module because the extension_pages CSP forbids inline scripts.
+// §6). Kept in an external module because the extension_pages CSP forbids inline scripts.
 //
 // Enrolment is one step (§6): a valid code into an open window enrols this browser under
 // the name below. A refusal is only visible here (the admin console has no list of
@@ -55,7 +55,7 @@ export function instanceNameErrorText(code) {
   }
 }
 
-// --- the service-address gate (§7) -----------------------------------------
+// --- the service-address gate (§6) -----------------------------------------
 // KEEP IN SYNC with extension/src/service-address.js — that file carries the rationale
 // (option A puts the RAW secret on the wire, so TLS is the only thing hiding it, so a
 // `ws://`/`http://` address is refused rather than hinted at, and a scheme-less address
@@ -146,7 +146,7 @@ export function enrollRejectText(reason) {
   return ENROLL_REJECT_TEXT[reason] || String(reason);
 }
 
-// A human label for an enroll state (§7). Unknown/empty reads as "не зарегистрирован".
+// A human label for an enroll state (§6). Unknown/empty reads as "не зарегистрирован".
 //
 // There is no "ожидает одобрения" anymore, in the label or in the states behind it: an
 // enroll_request is accepted or refused on the spot (§6), so a browser is either enrolled
@@ -227,7 +227,7 @@ export async function init(doc, chromeApi) {
   if (nameInput) nameInput.value = got[INSTANCE_NAME_KEY] || "";
   if (codeInput) codeInput.value = got[ENROLL_CODE_KEY] || "";
 
-  // Enroll state from the SW (durable-fact derived, §7). `addressError` is reported here
+  // Enroll state from the SW (durable-fact derived, §6). `addressError` is reported here
   // too: a profile whose stored address predates this gate (or a bundle bootstrap with a
   // ws:// serviceUrl) is refused by the SW, and the operator must see WHY rather than an
   // address that is filled in but does nothing.
@@ -328,7 +328,7 @@ export async function init(doc, chromeApi) {
   }
 
   // Submit enrollment: persist the code, then ask the SW to send the enroll_request
-  // with it now (§7 / acc 5).
+  // with it now (§6 / acc 5).
   if (submitBtn) {
     submitBtn.addEventListener("click", async () => {
       const code = codeInput ? codeInput.value.trim() : "";

@@ -20,7 +20,7 @@ export function chromeEnv() {
   return {
     // A bundle MAY ship an instance.json of the shape
     // `{"serviceUrl": "wss://host", "title": "..."}`, both optional, both mere defaults
-    // for the operator settings; it carries no credential (§7). Read best-effort; a
+    // for the operator settings; it carries no credential (§6). Read best-effort; a
     // missing/invalid file is fine.
     getInstanceConfig: async () => {
       try {
@@ -37,7 +37,7 @@ export function chromeEnv() {
     storageSessionGet: (key) => chrome.storage.session.get(key),
     storageSessionSet: (obj) => chrome.storage.session.set(obj),
     randomUUID: () => crypto.randomUUID(),
-    // 32 random bytes for the per-install secret (§7). Real Web Crypto in the browser.
+    // 32 random bytes for the per-install secret (§6). Real Web Crypto in the browser.
     randomBytes: (n) => {
       const a = new Uint8Array(n);
       crypto.getRandomValues(a);
@@ -56,6 +56,7 @@ import {
   INSTALL_UUID_KEY,
   SESSION_ID_KEY,
   ALLOW_EXECUTE_JS_KEY,
+  AGENT_ENABLED_KEY,
   CONNECTION_STATE_KEY,
   INSTANCE_SECRET_KEY,
   INSTANCE_SECRET_PENDING_KEY,
@@ -136,11 +137,14 @@ export class Connection {
     this.commandHandler = commandHandler || dispatchCommand;
     this.ws = null;
     this.config = null;
-    this.serviceAddress = null; // the wss/ws URL (storage.local setting, §7)
+    this.serviceAddress = null; // the wss/ws URL (storage.local setting, §6)
     this.installUuid = null;
     this.sessionId = null;
     this.helloAcked = false;
-    this._lastHelloWasPending = false; // which secret the last hello carried (§7 promote/discard)
+    // The agent access switch as last set in THIS worker (null: not touched here, the
+    // stored value decides). See agentEnabled().
+    this._agentSwitch = null;
+    this._lastHelloWasPending = false; // which secret the last hello carried (§6 promote/discard)
     // Why the operator-submitted code is NOT held in memory: an MV3 worker dies every
     // ~30 s, so an in-memory one-shot code is lost precisely in the cases that need it
     // (the socket was not open at submit time, the service was down). It lives in the
@@ -158,8 +162,7 @@ export class Connection {
   // `enrollState` and `hasAddress` are computed from DURABLE storage.local facts, NOT
   // from the in-memory helloAcked: at page open the MV3 worker is COLD, so an
   // ack-gated `connected` reads false and a healthy enrolled instance would render as
-  // "no connection". Actual connectivity stays with /api/state on the startpage; this
-  // branch is authoritative only for the enroll states (§7).
+  // "no connection". This branch is authoritative only for the enroll states (§6).
   async getConnectionState() {
     let persisted = {};
     try {
@@ -197,7 +200,7 @@ export class Connection {
     };
   }
 
-  // --- durable enroll facts + secret helpers (§7) ---------------------------
+  // --- durable enroll facts + secret helpers (§6) ---------------------------
   async _loadEnrollFacts() {
     try {
       const got = await this.env.storageLocalGet(ENROLL_STATE_KEY);
@@ -220,16 +223,15 @@ export class Connection {
     return typeof v === "string" && v.trim() ? v.trim() : null;
   }
 
-  // The service address + the reason it was refused, if it was (§7). The operator
+  // The service address + the reason it was refused, if it was (§6). The operator
   // setting wins; a bundle's instance.json serviceUrl is only a bootstrap fallback.
   //
   // The TLS gate lives HERE, at the single place every consumer resolves the address
-  // through — the /ext socket, the popup's and the startpage's /api Bearer, the
-  // quick-links flush. A refused address resolves to null, so those consumers do not
-  // "degrade to plaintext", they simply have nowhere to send the raw secret; and the
-  // refusal is logged and reported through get_connection_state instead of being
-  // invisible (see service-address.js for why an insecure address is not merely a
-  // quality-of-service problem).
+  // through — the /ext socket and the page notes' /api Bearer. A refused address
+  // resolves to null, so those consumers do not "degrade to plaintext", they simply have
+  // nowhere to send the raw secret; and the refusal is logged and reported through
+  // get_connection_state instead of being invisible (see service-address.js for why an
+  // insecure address is not merely a quality-of-service problem).
   async _addressState() {
     const raw =
       (await this._readSetting(SERVICE_ADDRESS_KEY)) ||
@@ -278,7 +280,7 @@ export class Connection {
     return await this._activeSecretHex();
   }
 
-  // Compute the enroll state from DURABLE facts only (§7). Order is load-bearing:
+  // Compute the enroll state from DURABLE facts only (§6). Order is load-bearing:
   // revoked (secret already wiped) → quarantined → approved → needs-enroll.
   //
   // There is no intermediate state between needs-enroll and approved: an enroll_request is
@@ -298,12 +300,11 @@ export class Connection {
 
   // Persist the facts a resurrected worker cannot re-derive. Called on inbound frames
   // OTHER than `command`, not only on hello_ack: an MV3 worker dies between events, and
-  // the status bar's "закрыт N назад" (§10) needs a fresh `lastSeenAt`.
+  // get_connection_state must still report a fresh `lastSeenAt`.
   //
-  // `command` frames are EXCLUDED because they are the hot path: a 200-tab pass is
-  // hundreds of them, and a storage write in front of every dispatch buys nothing —
-  // the 15 s heartbeat (`ping`) keeps the persisted value fresh to well within the
-  // second §10 needs, right through the pass.
+  // `command` frames are EXCLUDED because they are the hot path: an agent's bulk verb is
+  // a burst of them, and a storage write in front of every dispatch buys nothing — the
+  // 15 s heartbeat (`ping`) keeps the persisted value fresh right through the burst.
   //
   // The writes are CHAINED and snapshot their payload at call time: two frames handled
   // concurrently would otherwise race, and a late-landing ordinary frame could
@@ -405,8 +406,8 @@ export class Connection {
   }
 
   // The alarm handler: ensure an open socket when the instance has something to say
-  // (§6/§7). Independent of in-memory state — after a worker resurrection `this.ws` is
-  // null and we reconnect from scratch. Two gates before connecting:
+  // (§6). Independent of in-memory state — after a worker resurrection `this.ws` is
+  // null and we reconnect from scratch. Three gates before connecting:
   //   * no USABLE address — never configured, or configured and REFUSED by the TLS gate
   //     (_addressState): nothing to connect to (acc 13). An insecure address must not
   //     open a socket at all, because the very first frame would publish the secret;
@@ -416,14 +417,48 @@ export class Connection {
   //     alarm across the whole revoked fleet, forcing the server to accept and wait on an
   //     idle pre-auth socket for no reason. An enrolling instance always HAS a secret —
   //     submitEnrollment generates it before it reconnects — so a staged code needs no
-  //     separate gate here.
+  //     separate gate here;
+  //   * the agent access switch is OFF. Every path that dials — the alarm, the start of a
+  //     worker, the forced reconnects of enrolment and quarantine — comes through here, so
+  //     this one gate keeps a switched-off browser off the service. It is the LAST await:
+  //     a flip made while the earlier ones were pending is still seen.
   async ensureSocket() {
     await this.init();
     if (!this.serviceAddress) return;
     const hasSecret = (await this._activeSecretHex()) !== null;
     if (!hasSecret) return;
+    if (!(await this.agentEnabled())) return;
     if (this._socketLive()) return;
     this.connect();
+  }
+
+  // The agent access switch (AGENT_ENABLED_KEY): stored in chrome.storage.local, unset =
+  // ON. A value set in THIS worker wins over what storage answered, because the read may
+  // have been issued before the flip landed.
+  async agentEnabled() {
+    const got = await this.env.storageLocalGet(AGENT_ENABLED_KEY);
+    if (this._agentSwitch !== null) return this._agentSwitch;
+    return !(got && got[AGENT_ENABLED_KEY] === false);
+  }
+
+  // Flip the switch (the popup, via the service worker). OFF closes the socket at once,
+  // before the write, and ensureSocket refuses to dial from then on; ON only records it —
+  // the caller reconnects. The service sees an OFF browser as disconnected.
+  async setAgentEnabled(enabled) {
+    this._agentSwitch = enabled;
+    if (!enabled) {
+      const ws = this.ws;
+      this.ws = null; // first, so the socket's own onclose finds nothing of ours to clear
+      this.helloAcked = false;
+      if (ws) {
+        try {
+          ws.close();
+        } catch {
+          /* best-effort */
+        }
+      }
+    }
+    await this.env.storageLocalSet({ [AGENT_ENABLED_KEY]: enabled });
   }
 
   connect() {
@@ -457,8 +492,7 @@ export class Connection {
         // A closed socket is NOT a connection (§6 `get_connection_state.connected`):
         // leaving helloAcked true would show a dead instance as "на связи" until the
         // next alarm. `lastSeenAt` deliberately stays — it is when we last heard from
-        // the service, which is what makes "closed N ago" distinguishable from
-        // "never seen" in the status bar (§10).
+        // the service, which is what tells "closed N ago" from "never seen".
         this.helloAcked = false;
       }
       // Reconnect is the alarm's job; nothing scheduled here on purpose.
@@ -474,7 +508,7 @@ export class Connection {
     }
   }
 
-  // Decide the OPENING frame for a freshly opened socket (§7): an enroll_request while a
+  // Decide the OPENING frame for a freshly opened socket (§6): an enroll_request while a
   // submitted request is not known to exist server-side, else a hello authenticated by
   // the RAW secret. Every branch reads DURABLE facts only — the worker that opens this
   // socket is usually not the one the operator clicked "submit" in.
@@ -569,7 +603,7 @@ export class Connection {
     });
   }
 
-  // hello (§2/§7) authenticated by the secret under `secretKey`. The client does not
+  // hello (§2/§6) authenticated by the secret under `secretKey`. The client does not
   // self-report its id: the server hashes the RAW secret and resolves the id from it.
   // `_lastHelloWasPending` records WHICH secret this hello carried so _onApproved knows
   // whether a subsequent ok:true means "the re-enrolled secret was accepted" (promote) or
@@ -630,7 +664,7 @@ export class Connection {
     }
   }
 
-  // The instance is enrolled and the secret in play is active (§7) — reached from a
+  // The instance is enrolled and the secret in play is active (§6) — reached from a
   // successful hello_ack AND from `enroll_accepted`, which is the FIRST evidence a fresh
   // enrolment landed. Record the durable approved fact + the server-assigned id, and
   // resolve any pending re-enroll:
@@ -664,12 +698,12 @@ export class Connection {
     this._lastHelloWasPending = false;
   }
 
-  // hello_ack{ok:false} verdicts the client ACTS on (§7).
+  // hello_ack{ok:false} verdicts the client ACTS on (§6).
   async _onVerdict(code) {
     if (code === VERDICT_REVOKED) {
       // The operator revoked this instance: WIPE the secret and drop to needs-enroll,
       // so the only way back is a deliberate re-enrollment (§13/acc 8 tail). Keep the
-      // durable lastVerdict='revoked' so the status bar can say "отозван" even though
+      // durable lastVerdict='revoked' so the options page can say "отозван" even though
       // the secret (and thus the connection) is gone.
       await this.env.storageLocalRemove(INSTANCE_SECRET_KEY);
       await this.env.storageLocalRemove(INSTANCE_SECRET_PENDING_KEY);
@@ -694,10 +728,10 @@ export class Connection {
       return;
     }
     // protocol / origin / auth / duplicate: nothing to storage — rejectReason already
-    // records why for the status bar; the alarm keeps retrying.
+    // records why for get_connection_state; the alarm keeps retrying.
   }
 
-  // Quarantine (unknown_instance after approval, §7). We do NOT wipe the secret.
+  // Quarantine (unknown_instance after approval, §6). We do NOT wipe the secret.
   //
   // `unknown` is exactly what the server answers after a
   // restore from an OLD backup or a transient DB error — and it hits the WHOLE fleet at
@@ -749,7 +783,7 @@ export class Connection {
     }
     const type = msg && msg.type;
     // Any well-formed frame proves the service was alive just now: that is exactly what
-    // `lastSeenAt` reports to the startpage (§6). Persisting is fire-and-forget (the
+    // `lastSeenAt` reports (§6). Persisting is fire-and-forget (the
     // chain orders the writes and swallows failures) and SKIPPED for `command` — see
     // _persistConnectionState for why the hot path is excluded.
     this.lastSeenAt = this.env.now();

@@ -1,6 +1,6 @@
 // Tack — Click. Comment. Feed to AI.
 // https://gettack.dev | MIT License
-// Fork of https://github.com/Dkibkalo/tack at 35c31e33925ae2624af6d0e30f5ba5863f84b59b (v0.6.0): bridge to the Tabs Curator extension (Send, 🎤, async source hint) when window.__tack_bridge is set.
+// Fork of https://github.com/Dkibkalo/tack at 35c31e33925ae2624af6d0e30f5ba5863f84b59b (v0.6.0): bridge to the Curator extension (Send, 🎤, async source hint) when window.__tack_bridge is set.
 ;(function () {
   var D = document, W = window, notes = [], active = false
   var host, shadow, pins = [], checks = [], raf = 0, oPush, oRepl
@@ -1145,7 +1145,7 @@ border:1px solid var(--bd);padding:8px 16px;border-radius:8px;font-size:13px;box
       function () { toast('Clipboard blocked — use ☰ → Download .md') })
   }
 
-  // --- Fork: bridge to the Tabs Curator extension ---
+  // --- Fork: bridge to the Curator extension ---
   //
   // This script runs in the page's own world, which has no extension API. The extension
   // injects a relay next to it (src/tack-relay.js, isolated world) that takes these

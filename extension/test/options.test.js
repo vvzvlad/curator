@@ -9,11 +9,20 @@ import {
   serviceAddressError as optionsServiceAddressError,
 } from "../pages/options.js";
 import {
+  httpBaseFromServiceUrl,
   normalizeServiceAddress as swNormalizeServiceAddress,
   serviceAddressError as swServiceAddressError,
 } from "../src/service-address.js";
 
-// --- the service address gate (§7) ------------------------------------------
+describe("httpBaseFromServiceUrl", () => {
+  it("maps the wss socket URL to the https API base and trims slashes", () => {
+    expect(httpBaseFromServiceUrl("wss://host.example/")).toBe("https://host.example");
+    expect(httpBaseFromServiceUrl("ws://host.example")).toBe("http://host.example");
+    expect(httpBaseFromServiceUrl("https://host.example")).toBe("https://host.example");
+  });
+});
+
+// --- the service address gate (§6) ------------------------------------------
 describe("serviceAddressError", () => {
   // Option A puts the RAW secret on the wire (enroll_request, every hello, the /api
   // Bearer), so TLS is the ONLY thing hiding it: an unencrypted address is refused, not
@@ -70,7 +79,7 @@ describe("serviceAddressError", () => {
   });
 });
 
-// --- the scheme is derived, not demanded (§7) --------------------------------
+// --- the scheme is derived, not demanded (§6) --------------------------------
 describe("normalizeServiceAddress", () => {
   // The scheme is a decision this module makes (it IS the security decision), and only
   // for an address that carries none.
@@ -144,7 +153,7 @@ describe("enrollLabel", () => {
 
   it("surfaces the refusal reason — the only place a human ever sees it", () => {
     // There is no pending list in /admin anymore, so a refused enrolment leaves NO trace a
-    // human can look at except this label (and a /metrics counter). It must therefore say
+    // human can look at except this label. It must therefore say
     // what to change, not print the wire constant.
     expect(enrollLabel("needs-enroll", "id_taken")).toContain("имя уже занято");
     expect(enrollLabel("needs-enroll", "bad_id")).toContain("имя не подходит");
@@ -273,7 +282,7 @@ function fakeChrome(stored = {}, connectionState = { enrollState: "needs-enroll"
   return { chromeApi, sent, stored };
 }
 
-describe("options init (§7)", () => {
+describe("options init (§6)", () => {
   it("renders the enroll state, and submit sends submit_enrollment with the code", async () => {
     const doc = fakeDoc(IDS);
     const { chromeApi, sent, stored } = fakeChrome();
@@ -393,7 +402,7 @@ describe("options init (§7)", () => {
 });
 
 // --- the address gate, as the operator meets it -----------------------------
-describe("options: the service address is validated before it is stored (§7)", () => {
+describe("options: the service address is validated before it is stored (§6)", () => {
   it("does NOT store a plaintext ws:// address and says why", async () => {
     const doc = fakeDoc(IDS);
     const { chromeApi, stored } = fakeChrome();

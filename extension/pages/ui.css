@@ -5,21 +5,20 @@
    no url() image. The only typefaces are the ones already installed and every decoration
    is a CSS shape.
 
-   KEEP IN SYNC with the <style> block in startpage/index.html AND with templates/app.css
-   (the /admin console): the `:root` and dark-mode token blocks below are copied verbatim
-   in all three files, because neither the inline startpage CSS nor the service-served
-   console can link this file. Any token change must be mirrored in both other files.
+   KEEP IN SYNC with templates/app.css (the /admin console): the `:root` and dark-mode
+   token blocks below are copied verbatim in both files, because the service-served
+   console cannot link this file. Any token change must be mirrored there.
 
    The contrast claim comes with the tokens: EVERY TEXT TOKEN CLEARS WCAG AA (4.5:1) on
-   the real composited backdrop (card/chip/field over the gradient), in both themes. The
-   measured ratios and the derivation live in the startpage comment; the worst cases are
+   the real composited backdrop (card/chip/field over the gradient), in both themes; the
+   worst cases are
    light  text 12.9 · secondary 4.8 · muted 4.7 · accent 4.7 · red 4.8
    dark   text  8.3 · secondary 4.5 · muted 4.7 · accent 4.6 · red 5.0
-   These pages paint --sp-muted and --sp-red at 11px (field hints and refusals), which is
-   exactly where a grey that "looks fine" stops being readable — do not darken/lighten a
-   token here without re-measuring it there. */
+   These pages paint --sp-muted and --sp-red at 11px (refusals), which is exactly where a
+   grey that "looks fine" stops being readable — do not darken/lighten a token here
+   without re-measuring it. */
 
-/* --- tokens (copy of startpage/index.html) ---------------------------------- */
+/* --- tokens (copy of templates/app.css) ------------------------------------- */
 :root {
   color-scheme: light dark;
 
@@ -50,10 +49,10 @@
   --sp-shadow: 0 1px 2px rgba(40, 30, 80, 0.06), 0 14px 30px -22px rgba(40, 30, 80, 0.5);
   --sp-shadow-soft: 0 1px 2px rgba(40, 30, 80, 0.07);
 
-  /* Status dots (§10): four distinguishable instance states + the pause.
-     --sp-red is NOT dot-only: it also paints .sp-fallback (error lines, "Куратор
-     на паузе") and the "невалидно" flag, so it is a TEXT token and carries the
-     4.5:1 duty the dots alone would not have imposed. */
+  /* Status dots: the enrolled / not-enrolled pill of the options page.
+     --sp-red is NOT dot-only: it also paints the refusal line under a field
+     (.ui-error) and the invalid field's border, so it is a TEXT token and carries
+     the 4.5:1 duty the dots alone would not have imposed. */
   --sp-ok: #57b894;
   --sp-warn: #e8a13a;
   --sp-grey: #9aa0a6;
@@ -96,7 +95,7 @@
   }
 }
 
-/* Tokens these two pages need and the startpage has no use for, kept OUT of the copied
+/* Tokens these two pages need and the console has no use for, kept OUT of the copied
    blocks above so those stay a byte-comparable mirror. The invalid ring is the red at a
    low alpha; it is written per theme rather than derived with color-mix() so the pages
    do not depend on a Chromium version newer than the manifest requires. */
@@ -154,28 +153,12 @@ body.ui-options .ui-page {
   font: 600 15px/1.3 var(--sp-font);
 }
 
-.ui-subtitle {
-  margin: -8px 0 14px;
-  color: var(--sp-muted);
-  font-size: 11.5px;
-}
-
 code {
   padding: 1px 5px;
   border-radius: 4px;
   background: var(--sp-accent-soft);
   color: var(--sp-accent);
   font: 11.5px/1.4 var(--sp-mono);
-}
-
-/* A tab's origin can be arbitrarily long (and has no spaces to break at). It must wrap
-   inside the popup instead of widening it — a cropped popup hides the Save button. Each
-   wrapped fragment keeps the chip's padding and corners (box-decoration-break), or the
-   break looks like the chip was sliced. */
-.ui-subtitle code {
-  overflow-wrap: anywhere;
-  -webkit-box-decoration-break: clone;
-  box-decoration-break: clone;
 }
 
 /* --- fields ---------------------------------------------------------------- */
@@ -192,8 +175,7 @@ code {
   color: var(--sp-secondary);
 }
 
-.ui-input,
-.ui-select {
+.ui-input {
   width: 100%;
   height: 32px;
   padding: 0 10px;
@@ -205,16 +187,11 @@ code {
   font: 13px/1.2 var(--sp-font);
 }
 
-.ui-select {
-  padding-right: 6px; /* leave the native arrow its room */
-}
-
 .ui-input::placeholder {
   color: var(--sp-muted);
 }
 
 .ui-input:focus,
-.ui-select:focus,
 .ui-button:focus-visible,
 .ui-checkbox input:focus-visible {
   outline: 2px solid var(--sp-accent);
@@ -229,13 +206,6 @@ code {
   box-shadow: 0 0 0 3px var(--ui-invalid-ring);
 }
 
-.ui-hint {
-  margin: 5px 0 0;
-  color: var(--sp-muted);
-  font-size: 11px;
-  line-height: 1.45;
-}
-
 .ui-error {
   margin: 6px 0 0;
   color: var(--sp-red);
@@ -246,34 +216,6 @@ code {
 /* No error, no gap: the field keeps its compact spacing until something is refused. */
 .ui-error:empty {
   display: none;
-}
-
-/* --- the impact block (popup) ---------------------------------------------- */
-/* The server's preview text, verbatim. It is MULTI-LINE (popup.js `summarize` joins its
-   lines with \n) and reaches the DOM as textContent, one text node — so `pre-line` is
-   what keeps the line breaks, and ::first-line is the only way to lift the headline out
-   of the block without a second element that popup.js would have to write into. The bar
-   is the accent, never red: "0 tabs" is a perfectly normal answer here.
-
-   ::first-line paints the first visual line, which may end mid-sentence, so the emphasis
-   is weight + colour at the same size (a size change mid-sentence looks broken). */
-.ui-impact {
-  margin: 2px 0 13px;
-  padding: 10px 12px;
-  border: 1px solid var(--sp-line);
-  border-left: 3px solid var(--sp-accent);
-  border-radius: 9px;
-  background: var(--sp-card);
-  box-shadow: var(--sp-shadow);
-  color: var(--sp-muted);
-  font-size: 11px;
-  line-height: 1.5;
-  white-space: pre-line;
-}
-
-.ui-impact::first-line {
-  color: var(--sp-text);
-  font-weight: 600;
 }
 
 /* --- buttons, checkbox, status --------------------------------------------- */
@@ -297,9 +239,15 @@ code {
   cursor: default;
 }
 
-/* The popup's "Разметить страницу" sits above the rule form's title. */
-#tack {
-  margin: 0 0 16px;
+/* The popup's agent switch, above «Разметить страницу». OFF is painted in the danger
+   colour so a switched-off agent is not mistaken for a working one; --sp-on-accent on
+   --sp-danger clears 4.5:1 in both themes (5.6 light, 11 dark). */
+#agent {
+  margin: 0 0 10px;
+}
+
+#agent.is-off {
+  background: var(--sp-danger);
 }
 
 .ui-checkbox {

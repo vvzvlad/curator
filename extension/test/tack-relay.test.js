@@ -62,8 +62,8 @@ describe("tack-relay: what passes from the page to the worker", () => {
     dispatch(win, { tack: "voice-stop", id: "b" });
     dispatch(win, { tack: "voice-cancel", id: "b2" });
     // Not Tack's: another worker message, a prototype key, a reply, a request without id.
-    dispatch(win, { tack: "get_credential", id: "c" });
-    dispatch(win, { type: "get_credential", id: "d" });
+    dispatch(win, { tack: "set_agent_enabled", id: "c" });
+    dispatch(win, { type: "set_agent_enabled", id: "d" });
     dispatch(win, { tack: "toString", id: "e" });
     dispatch(win, { tackReply: { ok: true }, id: "f" });
     dispatch(win, { tack: "send" });

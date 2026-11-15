@@ -1,11 +1,11 @@
-// The service address gate (§7). The address is an operator SETTING (a universal
+// The service address gate (§6). The address is an operator SETTING (a universal
 // bundle has no generator to stamp it), and it decides the transport for every
 // credential this extension owns.
 //
 // WHY THIS IS A GATE AND NOT A HINT. The client sends
 // the RAW instance secret and the server hashes it. That raw secret goes on the wire in
 // the enroll_request, in EVERY `hello` (once a minute, forever) and as the `/api` Bearer
-// of the startpage and the popup — and the ONLY thing hiding it is TLS. A typo'd
+// of the page notes — and the ONLY thing hiding it is TLS. A typo'd
 // `ws://curator.lan:8000` therefore does not degrade the system, it publishes a
 // permanent credential (plus the one-time window code) to every passive listener on the
 // segment, while every screen keeps saying "connected". Nothing downstream can detect
@@ -62,8 +62,8 @@ export function normalizeServiceAddress(raw) {
   return (LOOPBACK_HOSTS.includes(hostname) ? "ws://" : "wss://") + bare;
 }
 
-// Machine codes, mapped to human text by each UI (the same shape as the enroll_rejected
-// reasons): the options page speaks English, the startpage Russian.
+// Machine codes, mapped to human text by the options page (the same shape as the
+// enroll_rejected reasons).
 export const ADDR_EMPTY = "empty"; // nothing configured — not an error, just unset
 export const ADDR_MALFORMED = "malformed"; // not a URL, or a scheme we do not speak
 export const ADDR_HTTP_SCHEME = "http-scheme"; // a site URL where a socket URL is needed
@@ -90,4 +90,13 @@ export function serviceAddressError(raw) {
   }
   if (url.protocol === "http:" || url.protocol === "https:") return ADDR_HTTP_SCHEME;
   return ADDR_MALFORMED;
+}
+
+// The HTTP base of the service's /api for an address this gate admitted: wss:// → https://,
+// ws:// → http:// (loopback only, see above); trailing slashes trimmed.
+export function httpBaseFromServiceUrl(serviceUrl) {
+  const base = String(serviceUrl || "").replace(/\/+$/, "");
+  if (base.startsWith("wss://")) return "https://" + base.slice("wss://".length);
+  if (base.startsWith("ws://")) return "http://" + base.slice("ws://".length);
+  return base;
 }

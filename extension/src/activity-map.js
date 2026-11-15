@@ -297,7 +297,7 @@ export function seedCuratorTab(tabId, seed, now) {
   });
 }
 
-// curatorCause write-BEFORE-operation (§6). The command layer (next phase) calls
+// curatorCause write-BEFORE-operation (§6). The command layer (commands.js) calls
 // this BEFORE tabs.remove / tabs.move and AWAITS it; any onActivated in the
 // window(s) within CURATOR_CAUSE_WINDOW_MS is then NOT counted as activity. For a
 // move, pass BOTH windows (source — where a neighbour is activated — and target).

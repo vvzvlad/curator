@@ -13,6 +13,7 @@ import {
   readJobInWorld,
   handleDebuggerDetach,
   handleDebuggerEvent,
+  setAgentSwitchOn,
   __resetDebuggerState,
 } from "../src/commands.js";
 import * as activityMap from "../src/activity-map.js";
@@ -21,7 +22,6 @@ import {
   CMD_CLOSE_TAB,
   CMD_GET_TAB,
   CMD_FOCUS_TAB,
-  CMD_FOCUS_WINDOW,
   CMD_NAVIGATE_TAB,
   CMD_DOWNLOAD_FILE,
   CMD_MERGE_WINDOWS,
@@ -88,7 +88,6 @@ describe("stale_session rejects every verb without executing", () => {
     [CMD_CLOSE_TAB, { tabId: 1, expect: {} }],
     [CMD_GET_TAB, { tabId: 1 }],
     [CMD_FOCUS_TAB, { tabId: 1 }],
-    [CMD_FOCUS_WINDOW, { windowId: 1 }],
     [CMD_NAVIGATE_TAB, { tabId: 1, url: "https://x/" }],
     [CMD_MERGE_WINDOWS, { windowIds: [2], targetWindowId: 1 }],
     [CMD_MOVE_TAB, { tabId: 1, windowId: 2 }],
@@ -171,8 +170,8 @@ describe("open_tab", () => {
   // --- §9: the window choice is DETERMINISTIC, never "wherever create lands" ----
   it("targets the NORMAL window with the most tabs, ignoring a focused POPUP (§9)", async () => {
     // The popup is the last-focused window and has the most tabs of all; a bare
-    // tabs.create would land there and the copy would be invisible to the pass
-    // (phase B never completes). Drop the explicit windowId and this reddens.
+    // tabs.create would land there, in a window the owner does not work in. Drop the
+    // explicit windowId and this reddens.
     globalThis.chrome = createChromeMock({
       tabs: [
         { id: 1, windowId: 1, url: "https://a/" },
@@ -277,10 +276,10 @@ describe("open_tab", () => {
 
   it("a mid-DRAG refusal is busy_dragging, NOT a new window (§9)", async () => {
     // The retry must not treat every rejection as "the window vanished": a human
-    // dragging a tab makes Chromium refuse tab edits, and a pass with three relocations
-    // would leave three stray background windows with no self-healing (a one-tab window
-    // is never picked again). Phase A defers an open failure without a strike
-    // (src/curator/phases.py), so refusing honestly is the cheaper answer.
+    // dragging a tab makes Chromium refuse tab edits, and three relocations would leave
+    // three stray background windows with no self-healing (a one-tab window is never
+    // picked again). The caller can simply retry, so refusing honestly is the cheaper
+    // answer.
     globalThis.chrome = createChromeMock({
       tabs: [{ id: 1, windowId: 1, url: "https://a/" }],
       windows: [{ id: 1, type: "normal", state: "normal" }],
@@ -418,7 +417,7 @@ describe("open_tab", () => {
   });
 
   it("#45: WITHOUT a windowId, the vanished-window retry still fires (auto-select unchanged)", async () => {
-    // Acceptance 5 / compatibility: the curator's own pass names no window, so its
+    // Acceptance 5 / compatibility: a relocate_tab copy names no window, so the
     // auto-select AND its self-healing retry must be exactly as before. This is the
     // mirror of the test above: same race, opposite handling, because WE chose the window.
     globalThis.chrome = createChromeMock({
@@ -501,30 +500,6 @@ describe("close_tab edge re-check (§6)", () => {
     expect(remove).not.toHaveBeenCalled();
   });
 
-  it("precondition_failed when idle age fell below minIdleMs", async () => {
-    chromeWithTab();
-    const remove = vi.spyOn(chrome.tabs, "remove");
-    // The tab was re-viewed 1s ago per the OWN map, but the command wants >=60s idle.
-    const map = spyMap({ tabs: { 7: { lastActive: NOW - 1000 } } });
-    const res = await dispatchCommand(
-      frame(CMD_CLOSE_TAB, { tabId: 7, expect: { url: "https://x/", minIdleMs: 60000 } }),
-      ctx({ map }),
-    );
-    expect(res.error.code).toBe("precondition_failed");
-    expect(remove).not.toHaveBeenCalled();
-    expect(map.markCuratorCause).not.toHaveBeenCalled();
-  });
-
-  it("passes minIdleMs when the map shows the tab idle long enough", async () => {
-    chromeWithTab();
-    const map = spyMap({ tabs: { 7: { lastActive: NOW - 5 * 60000 } } });
-    const res = await dispatchCommand(
-      frame(CMD_CLOSE_TAB, { tabId: 7, expect: { url: "https://x/", minIdleMs: 60000 } }),
-      ctx({ map }),
-    );
-    expect(res.ok).toBe(true);
-  });
-
   it("precondition_failed when the url diverged from expect.url", async () => {
     chromeWithTab({ url: "https://x/moved" });
     const res = await dispatchCommand(
@@ -593,25 +568,6 @@ describe("get / focus / navigate", () => {
     chromeWithTab();
     const res = await dispatchCommand(frame(CMD_FOCUS_TAB, { tabId: 42 }), ctx());
     expect(res.error.code).toBe("no_such_tab");
-  });
-
-  it("focus_window raises the window WITHOUT touching any tab", async () => {
-    chromeWithTab();
-    const tabUpdate = vi.spyOn(chrome.tabs, "update");
-    const winUpdate = vi.spyOn(chrome.windows, "update");
-    const res = await dispatchCommand(frame(CMD_FOCUS_WINDOW, { windowId: 3 }), ctx());
-    expect(res.ok).toBe(true);
-    expect(winUpdate).toHaveBeenCalledWith(3, { focused: true });
-    // The whole point of focus_window: no tab is activated (contrast focus_tab).
-    expect(tabUpdate).not.toHaveBeenCalled();
-  });
-
-  it("focus_window maps a missing window to no_window and updates nothing", async () => {
-    chromeWithTab();
-    const winUpdate = vi.spyOn(chrome.windows, "update");
-    const res = await dispatchCommand(frame(CMD_FOCUS_WINDOW, { windowId: 999 }), ctx());
-    expect(res.error.code).toBe("no_window");
-    expect(winUpdate).not.toHaveBeenCalled();
   });
 
   it("navigate_tab happy (http/https validated) updates the url", async () => {
@@ -911,9 +867,9 @@ describe("merge_windows", () => {
   });
 
   it("a target window that CLOSED since the snapshot answers no_window, not internal", async () => {
-    // The service decided on the step-3 snapshot; a pass runs for minutes. `no_window`
-    // is in the service's _CLIENT_ERRORS (src/api/instances.py) => 409 + refetch, so the
-    // page re-reads state. `internal` would become a 502 and nothing would re-read.
+    // The caller decided on a snapshot that may be minutes old. `no_window` tells it
+    // "your picture of the windows is stale, re-read it"; `internal` would read as a
+    // fault and nothing would re-read.
     globalThis.chrome = createChromeMock({
       tabs: [{ id: 100, windowId: 1, url: "https://a/" }],
       windows: [{ id: 1, type: "normal", state: "normal" }],
@@ -1310,7 +1266,7 @@ describe("move_tab", () => {
   it("#45: extraction PRESERVES the clock — seedCuratorTab restores the pre-move age", async () => {
     // Chrome fires onActivated in the new window (unmarkable — its id does not exist yet),
     // which would rejuvenate the tab. The command reads the tab's age BEFORE the move and
-    // re-seeds it after, so the next pass sees it exactly as old as before (§5). Remove
+    // re-seeds it after, so list_tabs reports it exactly as old as before (§5). Remove
     // the restore and seedCuratorTab is never called => this reddens.
     chromeTwoNormalWindows();
     const map = spyMap({
@@ -1336,7 +1292,7 @@ describe("move_tab", () => {
     // Outcome test on the REAL activity map (not the spy): seed tab 100 old, extract it
     // into a new window, THEN fire the onActivated Chrome delivers in that fresh window.
     // The new window is marked curatorCause after create, so the activation is suppressed
-    // and the re-seeded age stands — the next pass sees the tab exactly as old as before
+    // and the re-seeded age stands — list_tabs reports the tab exactly as old as before
     // (§5). Reddens WITHOUT the post-create markCuratorCause(newWindowId): the late
     // onActivated would then stamp lastActive = NOW. This is what the spy test above (which
     // only checks seedCuratorTab was CALLED) cannot catch.
@@ -1679,7 +1635,7 @@ describe("#49 bulk open_tab {items} + hoisted-out-of-loop work", () => {
     expect(getLF).toHaveBeenCalledTimes(1);
     expect(get).not.toHaveBeenCalled();
     expect(map.markCuratorCause).toHaveBeenCalledTimes(1);
-    expect(map.readMap).not.toHaveBeenCalled(); // no minIdleMs => no map read at all
+    expect(map.readMap).not.toHaveBeenCalled();
     expect(elapsed).toBeLessThan(1000); // trivially inside any cmd_timeout_ms budget
   });
 });
@@ -2277,7 +2233,7 @@ function chromeWithOneTab5(url = "https://x/") {
 
 describe("set_input", () => {
   it("runs with the execute_js checkbox OFF — a fixed function is not eval (§12)", async () => {
-    // The verb writes to the page (a mutation, pause-gated on the service side), but its BODY
+    // The verb writes to the page (a mutation), but its BODY
     // is fixed and takes only DATA, so the extension edge needs no execute_js checkbox.
     chromeWithOneTab5();
     chrome.__state.scriptResults = [{ result: { ok: true, kind: "input" } }];
@@ -2529,7 +2485,7 @@ describe("clickInWorld — click's injected body", () => {
 
 describe("click", () => {
   it("runs with the execute_js checkbox OFF — a fixed function is not eval (§12)", async () => {
-    // The verb clicks the page (a mutation, pause-gated on the service side), but its BODY is fixed
+    // The verb clicks the page (a mutation), but its BODY is fixed
     // and takes only DATA, so the extension edge needs no execute_js checkbox.
     chromeWithOneTab5();
     chrome.__state.scriptResults = [{ result: { ok: true } }];
@@ -2957,8 +2913,7 @@ describe("wait_for", () => {
 
 // --- navigate_tab waitUntil ---------------------------------------------------
 describe("navigate_tab waitUntil", () => {
-  it("DEFAULT (absent) is byte-for-byte today's behaviour: update, {ok:true}, no wait", async () => {
-    // The reset path (src/api/rules.py) calls this verb; it must not change at all.
+  it("DEFAULT (absent) is a bare update: {ok:true}, no wait", async () => {
     chromeWithOneTab("https://old/", { status: "complete" });
     const c = fakeClock();
     const res = await dispatchCommand(
@@ -3874,6 +3829,20 @@ describe("set_focus_emulation (chrome.debugger)", () => {
     );
     expect(res).toEqual({ ok: false, error: { code: "js_disabled", message: expect.any(String) } });
     expect(attach).not.toHaveBeenCalled();
+  });
+
+  it("agent switch OFF => a verb still in flight does not attach", async () => {
+    chromeWithOneTab();
+    await chrome.storage.local.set({ allowExecuteJs: true });
+    const attach = vi.spyOn(chrome.debugger, "attach");
+    setAgentSwitchOn(false);
+    const res = await dispatchCommand(
+      frame(CMD_SET_FOCUS_EMULATION, { tabId: 5, enabled: true }),
+      ctx(),
+    );
+    expect(res.ok).toBe(false);
+    expect(attach).not.toHaveBeenCalled();
+    expect(chrome.debugger._attached.has(5)).toBe(false);
   });
 
   it("enable: attaches, turns emulation on, and KEEPS the tab attached", async () => {

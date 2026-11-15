@@ -1,9 +1,9 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import { createChromeMock, FakeWebSocket, settle } from "./chrome-mock.js";
 import { chromeEnv, Connection } from "../src/connection.js";
-import { PROTOCOL_VERSION } from "../src/constants.js";
+import { AGENT_ENABLED_KEY, PROTOCOL_VERSION } from "../src/constants.js";
 
-// instance.json is now only an OPTIONAL address bootstrap (§7): the shared token +
+// instance.json is now only an OPTIONAL address bootstrap (§6): the shared token +
 // self-reported instanceId are GONE. The credential is a per-profile secret.
 const CONFIG = {
   title: "Test instance",
@@ -96,7 +96,7 @@ describe("ids & config (§6)", () => {
   });
 });
 
-describe("hello (§6/§7)", () => {
+describe("hello (§6)", () => {
   it("sends a secret-authenticated hello on socket open — NO token, NO self-reported id", async () => {
     const conn = makeConnection();
     await conn.ensureSocket();
@@ -114,7 +114,7 @@ describe("hello (§6/§7)", () => {
       sessionId: conn.sessionId,
       allowExecuteJs: false,
     });
-    // The shared token and the self-reported instanceId are GONE from the wire (§7):
+    // The shared token and the self-reported instanceId are GONE from the wire (§6):
     // the server resolves the id from the secret. Their absence is the whole point.
     expect(ws.sent[0].token).toBeUndefined();
     expect(ws.sent[0].instanceId).toBeUndefined();
@@ -158,7 +158,7 @@ describe("helloAcked is ack-gated, not open-gated (§6)", () => {
     // never reached the handler at all (a broken onmessage wiring, a frame dropped by
     // JSON.parse). The reject reason is the POSITIVE half — it can only be set by the
     // handler having actually run on this frame — so the two together prove the
-    // negative for the right reason (§6/§10: the four states must be distinguishable).
+    // negative for the right reason (§6: a rejection must be told apart from no connection).
     expect(conn.helloAcked).toBe(false);
     expect(conn.rejectReason).toBe("auth");
     expect(conn.lastSeenAt).not.toBe(null);
@@ -291,7 +291,7 @@ describe("ensureSocket idempotence (§6)", () => {
 });
 
 // ============================================================================
-// Enrollment (§7)
+// Enrollment (§6)
 // ============================================================================
 
 // A bare env (stubbable crypto) around the current chrome mock.
@@ -300,7 +300,7 @@ function bareConn(overrides = {}) {
   return new Connection(env, { buildSnapshot: async () => ({}) });
 }
 
-describe("secret (§7, option A: raw secret on the wire)", () => {
+describe("secret (§6, option A: raw secret on the wire)", () => {
   it("generates a 32-byte secret ONCE, persists it as hex, and exposes it RAW as the /api Bearer", async () => {
     // Fresh profile: drop the beforeEach seed. Stub ONLY randomBytes (via the env seam).
     await chrome.storage.local.remove("instanceSecret");
@@ -323,7 +323,7 @@ describe("secret (§7, option A: raw secret on the wire)", () => {
   });
 });
 
-describe("enroll_request frame (§6/§7)", () => {
+describe("enroll_request frame (§6)", () => {
   it("sends enroll_request{code, secret, installUuid, instanceId} — NOT a hello", async () => {
     // Keep the seeded secret but make the state not-enrolled, and stage a name.
     await chrome.storage.local.set({
@@ -508,7 +508,7 @@ describe("enroll_request frame (§6/§7)", () => {
   });
 });
 
-describe("hello_ack{ok:false} verdicts (§7)", () => {
+describe("hello_ack{ok:false} verdicts (§6)", () => {
   it("`revoked` WIPES the secret and drops to needs-enroll (records lastVerdict)", async () => {
     const conn = makeConnection();
     await conn.ensureSocket();
@@ -746,7 +746,7 @@ describe("hello_ack{ok:false} verdicts (§7)", () => {
   });
 });
 
-describe("socket identity guard (§6/§7)", () => {
+describe("socket identity guard (§6)", () => {
   it("ignores a late frame from a PREEMPTED socket (structural no-wrong-promotion)", async () => {
     const conn = makeConnection();
     await conn.ensureSocket();
@@ -767,9 +767,9 @@ describe("socket identity guard (§6/§7)", () => {
 });
 
 // ============================================================================
-// The service address is a TLS gate, not a hint (§7)
+// The service address is a TLS gate, not a hint (§6)
 // ============================================================================
-describe("service address gate (§7)", () => {
+describe("service address gate (§6)", () => {
   // Option A puts the RAW secret on the wire — in the enroll_request, in every hello and
   // as the /api Bearer — so an unencrypted address does not degrade the system, it
   // publishes a permanent credential. The client must refuse to open the socket at all.
@@ -844,8 +844,8 @@ describe("service address gate (§7)", () => {
   });
 
   it("hides the /api credential too while the address is refused", async () => {
-    // The startpage and the popup take the Bearer from the SW; a refused address must not
-    // resolve for them either, or the raw secret still goes out over plain http.
+    // Page notes take the Bearer from the SW; a refused address must not resolve for them
+    // either, or the raw secret still goes out over plain http.
     await chrome.storage.local.set({ serviceAddress: "ws://curator.lan:8000" });
     const conn = makeConnection();
     await conn.init();
@@ -853,7 +853,7 @@ describe("service address gate (§7)", () => {
   });
 });
 
-describe("enrollState from durable storage with a COLD worker (§7)", () => {
+describe("enrollState from durable storage with a COLD worker (§6)", () => {
   it("an enrolled instance reads as approved even though helloAcked is false", async () => {
     // The operator's address is a durable setting; the worker is cold (never connected).
     await chrome.storage.local.set({ serviceAddress: "wss://host.example" });
@@ -872,5 +872,28 @@ describe("enrollState from durable storage with a COLD worker (§7)", () => {
     expect(await conn.getEnrollState()).toBe("needs-enroll");
     await conn.ensureSocket();
     expect(conn.ws).toBe(null); // nothing to say => no churn before enrollment
+  });
+});
+
+describe("agent access switch", () => {
+  it("a flip to off while ensureSocket waits on the stored switch opens no socket", async () => {
+    // The stored value is read before the flip and answered after it: the worker must go
+    // by the flip, or an alarm that was already mid-ensureSocket redials a switched-off
+    // browser.
+    let answerRead;
+    const env = testEnv();
+    const realGet = env.storageLocalGet;
+    env.storageLocalGet = (key) =>
+      key === AGENT_ENABLED_KEY ? new Promise((r) => (answerRead = r)) : realGet(key);
+    const conn = new Connection(env, { buildSnapshot: async () => ({}) });
+
+    const pending = conn.ensureSocket();
+    await flush();
+    expect(answerRead).toBeTypeOf("function"); // ensureSocket is parked on the read
+    await conn.setAgentEnabled(false);
+    answerRead({}); // unset = on: what storage held when it was read
+    await pending;
+
+    expect(conn.ws).toBe(null);
   });
 });

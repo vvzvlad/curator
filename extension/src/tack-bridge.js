@@ -7,12 +7,11 @@
 // only: `tack_send` posts the notes to the service, `tack_voice_start` / `tack_voice_stop`
 // drive a microphone recording in an offscreen document (pages/offscreen.js) and post it
 // for transcription, `tack_voice_cancel` (the note popup closed mid-recording) drops it.
-// The service is reached over `/api/*` with the instance secret as the Bearer, the same
-// credential as quick links (§6).
+// The service is reached over `/api/*` with the instance secret as the Bearer (§6).
 //
 // Dependency-injected via `env` (see service-worker.js `tackEnv`) so vitest can run it.
 
-import { httpBaseFromServiceUrl } from "./quicklinks.js";
+import { httpBaseFromServiceUrl } from "./service-address.js";
 
 // The only types a website's frame may send to the worker, and it may send nothing else.
 export const TACK_PAGE_TYPES = new Set([
@@ -30,7 +29,7 @@ const RELAY_FILES = ["src/tack-relay.js"];
 
 // A frame of a website (a content script such as the relay) rather than one of the
 // extension's own pages: it has a tab, and its URL is not under the extension's origin.
-// The startpage also lives in a tab, which is why the URL decides.
+// The options page also lives in a tab, which is why the URL decides.
 export function isContentScript(sender, extensionBase) {
   return Boolean(sender && sender.tab) && !String(sender.url || "").startsWith(extensionBase);
 }
@@ -160,8 +159,8 @@ export async function handleTackPageMessage(env, message) {
   }
 }
 
-// The real chrome bindings. `credential` comes from the worker's connection (the same
-// source get_credential reads).
+// The real chrome bindings. `credential` comes from the worker's connection: the resolved
+// service address and the active instance secret.
 export function chromeTackEnv(chromeApi, credential, fetchFn) {
   return {
     executeScript: (injection) => chromeApi.scripting.executeScript(injection),

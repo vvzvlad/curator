@@ -17,8 +17,12 @@ import {
 } from "./activity-map.js";
 import { buildSnapshot } from "./snapshot.js";
 import { chromeEnv, Connection } from "./connection.js";
-import { handleDebuggerDetach, handleDebuggerEvent } from "./commands.js";
-import { enqueueOp, flushQueue } from "./quicklinks.js";
+import {
+  detachAllDebuggers,
+  handleDebuggerDetach,
+  handleDebuggerEvent,
+  setAgentSwitchOn,
+} from "./commands.js";
 import {
   TACK_PAGE_TYPES,
   activateTack,
@@ -26,12 +30,7 @@ import {
   handleTackPageMessage,
   isContentScript,
 } from "./tack-bridge.js";
-import {
-  TICK_MS,
-  RECONNECT_ALARM,
-  TICK_ALARM,
-  INSTANCE_ID_KEY,
-} from "./constants.js";
+import { TICK_MS, RECONNECT_ALARM, TICK_ALARM } from "./constants.js";
 
 const now = () => Date.now();
 
@@ -50,30 +49,8 @@ const logFail = (p) => {
 // scripting + the activity map and answered with a `response` frame.
 const connection = new Connection(chromeEnv(), { buildSnapshot });
 
-// Quick-links queue env (§6/§10): the SW owns the durable offline op queue and its
-// flush. The credential moved off instance.json onto the SW (§7): the `/api/*` Bearer
-// is now the RAW instance secret (slice C / option A — the server hashes it), and the
-// address is the operator setting in storage.local. quicklinks.js still reads
-// `config.serviceUrl` + `config.token`, so we synthesize that shape from the
-// connection's resolved address + raw secret.
-function quickLinksEnv() {
-  return {
-    getInstanceConfig: async () => {
-      await connection.init();
-      return {
-        serviceUrl: await connection._resolveAddress(),
-        token: await connection._apiSecret(), // slice C: the /api credential IS the raw secret
-      };
-    },
-    storageLocalGet: (key) => chrome.storage.local.get(key),
-    storageLocalSet: (obj) => chrome.storage.local.set(obj),
-    fetchFn: (...a) => fetch(...a),
-    randomUUID: () => crypto.randomUUID(),
-    now: () => Date.now(),
-  };
-}
-
-// Page notes env (§16 item 26): the same /api credential as quick links.
+// Page notes env (§16 item 26): the `/api/*` Bearer is the RAW instance secret (the server
+// hashes it) and the address is the operator setting in storage.local.
 function tackEnv() {
   return chromeTackEnv(
     chrome,
@@ -155,11 +132,6 @@ chrome.alarms.onAlarm.addListener((alarm) => {
     ensureSocket();
   } else if (alarm.name === TICK_ALARM) {
     logFail(onTick(now()));
-    // Opportunistically drain the quick-links queue: an op enqueued offline flushes
-    // once connectivity returns, without waiting for the next enqueue (§10).
-    flushQueue(quickLinksEnv()).catch((e) =>
-      console.error("[ext] quick-links flush failed:", e),
-    );
   }
 });
 
@@ -171,8 +143,7 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 // phase — the next fire is pushed a full period out. A self-navigating tab (§5, the
 // Grafana playlist) wakes the worker every ~35–55 s and the worker dies in between,
 // so every cold start would re-arm a 60 s alarm that never gets to fire: the tick
-// stops happening at all, the watched tab ages unrecorded and the opportunistic
-// quick-links flush starves.
+// stops happening at all and the watched tab ages unrecorded.
 async function ensureAlarms() {
   for (const name of [RECONNECT_ALARM, TICK_ALARM]) {
     const existing = await chrome.alarms.get(name);
@@ -192,17 +163,31 @@ chrome.runtime.onStartup.addListener(ensureAlarmsSafely);
 ensureAlarmsSafely();
 ensureSocket();
 
-// Revive a STRANDED claimed quick-links batch (§10): if the worker died mid-POST, the
-// batch sits in storage marked claimed and nothing else would ever resend it — the
-// next enqueue only appends. flushQueue re-sends it verbatim, under its ORIGINAL
-// Idempotency-Key, so a POST that actually landed is a server-side no-op.
-flushQueue(quickLinksEnv()).catch((e) =>
-  console.error("[ext] quick-links flush on start failed:", e),
-);
+// --- the agent access switch (popup) ---------------------------------------
+// OFF: the /ext socket is closed and stays closed (Connection.ensureSocket is the single
+// dialling path and refuses while off), and every debugger session is detached. The
+// toolbar badge reads "OFF" so the state shows without opening the popup; every worker
+// start paints it from storage, so a browser restart or an extension reload shows it too.
+const AGENT_OFF_BADGE = "OFF";
+const showAgentBadge = (enabled) =>
+  chrome.action.setBadgeText({ text: enabled ? "" : AGENT_OFF_BADGE });
+
+connection
+  .agentEnabled()
+  .then(showAgentBadge)
+  .catch((e) => console.error("[ext] agent switch badge failed:", e));
+
+async function switchAgent(enabled) {
+  setAgentSwitchOn(enabled);
+  await connection.setAgentEnabled(enabled);
+  if (enabled) await ensureSocket();
+  else await detachAllDebuggers();
+  await showAgentBadge(enabled);
+}
 
 // --- internal page <-> SW interface (§6) -----------------------------------
-// The startpage/options talk to the SW via runtime.sendMessage: identity,
-// connection state, and the quick-links op queue.
+// The popup and the options page talk to the SW via runtime.sendMessage: the agent
+// switch, page notes, enrollment and connection state.
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || typeof message !== "object") return false;
   // A website's frame (the Tack relay is a content script there) gets the tack_* page
@@ -211,6 +196,26 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (isContentScript(sender, chrome.runtime.getURL(""))) {
     if (!TACK_PAGE_TYPES.has(message.type)) return false;
     handleTackPageMessage(tackEnv(), message).then(sendResponse);
+    return true; // async response
+  }
+  if (message.type === "get_agent_enabled") {
+    connection
+      .agentEnabled()
+      .then((enabled) => sendResponse({ enabled }))
+      .catch((e) => {
+        console.error("[ext] get_agent_enabled failed:", e);
+        sendResponse({ enabled: null, error: String((e && e.message) || e) });
+      });
+    return true; // async response
+  }
+  if (message.type === "set_agent_enabled") {
+    const enabled = message.enabled === true;
+    switchAgent(enabled)
+      .then(() => sendResponse({ ok: true, enabled }))
+      .catch((e) => {
+        console.error("[ext] set_agent_enabled failed:", e);
+        sendResponse({ ok: false, error: String((e && e.message) || e) });
+      });
     return true; // async response
   }
   if (message.type === "tack_activate") {
@@ -223,51 +228,8 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       });
     return true; // async response
   }
-  if (message.type === "get_identity") {
-    // Identity moved off instance.json (§7): the id is SERVER-assigned — learned from
-    // `enroll_accepted` (and re-confirmed by every hello_ack) and stored durably, so a
-    // cold worker still answers. There is no separate `title`: the id IS the name (§6),
-    // which is why the enrolled id is the only thing reported here. Until this browser
-    // enrols, the locally-typed name is what it WANTS to be called; it is deliberately
-    // not returned as an identity, because nothing has agreed to it yet.
-    connection
-      .init()
-      .then(async () => {
-        const idGot = await chrome.storage.local.get(INSTANCE_ID_KEY);
-        sendResponse({ instanceId: (idGot && idGot[INSTANCE_ID_KEY]) || null });
-      })
-      .catch((e) => {
-        console.error("[ext] get_identity failed:", e);
-        sendResponse({ instanceId: null });
-      });
-    return true; // async response
-  }
-  if (message.type === "get_credential") {
-    // The startpage/popup ask the SW for the /api base + Bearer (§7): the address
-    // setting + the RAW instance secret. The raw secret crosses only
-    // SW->page in-process, then the TLS'd /api call — the server hashes it on receipt.
-    //
-    // `addressError` rides along for the SAME reason get_connection_state carries it: the
-    // TLS gate resolves a REFUSED address to null, so `serviceUrl: null` alone cannot tell
-    // "never configured" from "you typed ws://host and we refused it".
-    connection
-      .init()
-      .then(async () => {
-        const addr = await connection._addressState();
-        sendResponse({
-          serviceUrl: addr.address,
-          addressError: addr.error,
-          secret: await connection._apiSecret(),
-        });
-      })
-      .catch((e) => {
-        console.error("[ext] get_credential failed:", e);
-        sendResponse({ serviceUrl: null, addressError: null, secret: null });
-      });
-    return true; // async response
-  }
   if (message.type === "submit_enrollment") {
-    // The operator entered a window code in the settings UI and pressed submit (§7):
+    // The operator entered a window code in the settings UI and pressed submit (§6):
     // generate the secret if needed, mark the request pending, and send the
     // enroll_request now. Approval is learned later by a successful hello (acc 5).
     connection
@@ -290,21 +252,6 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       .catch((e) => {
         console.error("[ext] get_connection_state failed:", e);
         sendResponse({ connected: false, lastSeenAt: null, rejectReason: null });
-      });
-    return true; // async response
-  }
-  if (message.type === "enqueue_quicklink_op") {
-    // The startpage has already updated its own view optimistically; here the SW
-    // makes the op durable (queue + optimistic CACHE edit) and best-effort flushes
-    // it (§6/§10). {op, url?, title?, id?, order?}.
-    const { type: _t, ...op } = message;
-    const env = quickLinksEnv();
-    enqueueOp(env, op)
-      .then(() => flushQueue(env))
-      .then((res) => sendResponse({ ok: true, flush: res }))
-      .catch((e) => {
-        console.error("[ext] enqueue_quicklink_op failed:", e);
-        sendResponse({ ok: false, error: String((e && e.message) || e) });
       });
     return true; // async response
   }
