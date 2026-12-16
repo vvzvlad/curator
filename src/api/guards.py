@@ -74,6 +74,23 @@ class Caller:
     instance_id: str | None = None
 
 
+async def resolve_instance_id(app, raw_secret: str) -> str | None:
+    """The id of the ACTIVE instance a RAW secret belongs to, else ``None`` (unknown,
+    revoked, pending, or longer than any real secret). Leaf import (no cycle):
+    src.db.queries never imports the api package. The length is capped first so a hostile
+    Authorization header cannot make the server hash a multi-MB string (symmetric with the
+    /ext hello + enroll caps). A DB failure propagates: the caller decides how to refuse.
+    """
+    if len(raw_secret) > _MAX_INSTANCE_SECRET:
+        return None
+    from src.db.queries import resolve_secret
+
+    resolved = await app.state.db.read(lambda c: resolve_secret(c, raw_secret))
+    if resolved is not None and resolved[1] == "active":
+        return resolved[0]
+    return None
+
+
 async def require_api_caller(request: Request) -> Caller:
     """Authenticate an ``/api/*`` request and return (and store) its :class:`Caller`.
 
@@ -105,25 +122,16 @@ async def require_api_caller(request: Request) -> Caller:
         request.state.caller = caller
         return caller
 
-    # (3) Resolve the token as a RAW instance secret (server hashes it). Leaf import
-    # (no cycle): src.db.queries never imports the api package. Cap the length first so a
-    # hostile Authorization header cannot make the server hash a multi-MB string
-    # (symmetric with the /ext hello + enroll caps); an oversized token matches nothing.
-    if len(token) > _MAX_INSTANCE_SECRET:
-        raise HTTPException(status_code=401, detail="missing or invalid bearer token")
-    from src.db.queries import resolve_secret
-
+    # (3) Resolve the token as a RAW instance secret (server hashes it).
     try:
-        resolved = await request.app.state.db.read(
-            lambda c: resolve_secret(c, token)
-        )
+        instance_id = await resolve_instance_id(request.app, token)
     except Exception:
         # (4) The revocation check itself failed. Fail CLOSED with 503 — never let a
         # DB outage degrade into an anonymous or admin pass.
         raise HTTPException(status_code=503, detail="auth backend unavailable")
 
-    if resolved is not None and resolved[1] == "active":
-        caller = Caller(kind="instance", instance_id=resolved[0])
+    if instance_id is not None:
+        caller = Caller(kind="instance", instance_id=instance_id)
         request.state.caller = caller
         return caller
 

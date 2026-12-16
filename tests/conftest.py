@@ -2,10 +2,10 @@ import os
 
 # Provide the required tokens BEFORE any test module imports src.settings
 # (Settings() is instantiated at import time and would otherwise fail because
-# ADMIN_TOKEN / GROQ_API_KEY have no default). In CI the same variables are injected via
+# ADMIN_TOKEN / ASR_URL have no default). In CI the same variables are injected via
 # the workflow's `env:` block.
 os.environ.setdefault("ADMIN_TOKEN", "test-admin-token")
-os.environ.setdefault("GROQ_API_KEY", "test-groq-key")
+os.environ.setdefault("ASR_URL", "ws://127.0.0.1:9")
 
 import hashlib  # noqa: E402
 import sqlite3  # noqa: E402
@@ -15,7 +15,6 @@ from types import SimpleNamespace  # noqa: E402 - must follow the env defaults a
 import pytest  # noqa: E402
 
 ADMIN_TOKEN = "test-admin-token"
-GROQ_API_KEY = "test-groq-key"
 
 # --- THE settings surface for tests ------------------------------------------
 # One shared settings object: a field missing from a hand-rolled fixture surfaces as an
@@ -27,7 +26,7 @@ GROQ_API_KEY = "test-groq-key"
 _DEFAULTS: dict = {
     # tokens / transport
     "admin_token": ADMIN_TOKEN,
-    "groq_api_key": GROQ_API_KEY,
+    "asr_url": "ws://127.0.0.1:9",
     "protocol_version": 1,
     "host": "0.0.0.0",
     "port": 8000,

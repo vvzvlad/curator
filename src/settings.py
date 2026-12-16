@@ -2,7 +2,7 @@
 
 Every value comes from the environment (or `.env`); nothing is hardcoded. Non-secret
 tunables carry the §4 defaults, the DB path carries a dev-friendly default under data/,
-and ADMIN_TOKEN and GROQ_API_KEY are REQUIRED with no default and reject an empty/blank
+and ADMIN_TOKEN and ASR_URL are REQUIRED with no default and reject an empty/blank
 string as well as a missing variable (§4: "обязателен, пустой = отказ старта").
 """
 
@@ -44,10 +44,11 @@ class Settings(BaseSettings):
     # NOT the rejected option B ("the client sends a secretHash"), under which the stored
     # value would itself be the bearer credential and a DB leak would hand over the fleet.
     admin_token: str = Field(min_length=1)
-    # The Groq key POST /api/transcribe sends to Whisper to turn a voice note into text
-    # (§16 item 26). Required like the tokens: a voice note is part of the page-notes
-    # feature, and a missing key would surface only as a 502 at the first recording.
-    groq_api_key: str = Field(min_length=1)
+    # The speech recognizer /api/voice relays the owner's microphone to (a GigaAM
+    # container speaking the OpenAI Realtime transcription protocol). No default address,
+    # like every self-hosted service: a missing one would surface only at the first
+    # dictation.
+    asr_url: str = Field(min_length=1)
 
     # --- §4 tunables (non-secret): defaults are the architecture's numbers -------
     heartbeat_ms: int = 15000
@@ -131,7 +132,7 @@ class Settings(BaseSettings):
         # whitespace-only value) to the same word an unset variable gives.
         return v.strip() or UNKNOWN_REVISION
 
-    @field_validator("admin_token", "groq_api_key")
+    @field_validator("admin_token", "asr_url")
     @classmethod
     def _reject_blank_token(cls, v: str) -> str:
         # Field(min_length=1) already rejects a missing var and the empty string,
@@ -139,6 +140,13 @@ class Settings(BaseSettings):
         # a blank token can never silently become a live credential.
         if v is None or not v.strip():
             raise ValueError("must not be empty or blank")
+        return v
+
+    @field_validator("asr_url")
+    @classmethod
+    def _asr_url_is_a_websocket_url(cls, v: str) -> str:
+        if not v.startswith(("ws://", "wss://")):
+            raise ValueError("must start with ws:// or wss://")
         return v
 
     # A variable this class does not declare is never read, from the environment or from

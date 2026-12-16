@@ -2058,7 +2058,7 @@ async def _relocate_bulk(app, *, instance_from: str, tab_ids: list[int], instanc
 # --- page notes left with Tack (§16 item 26) ---------------------------------
 async def list_page_notes(app, *, include_done: bool = False,
                           url_contains: str | None = None) -> dict:
-    """Stored Tack exports, oldest first; open ones only unless ``include_done``."""
+    """Stored notes, oldest first; open ones only unless ``include_done``."""
     notes = await app.state.db.read(
         lambda c: page_notes_db.list_page_notes(c, bool(include_done), url_contains)
     )

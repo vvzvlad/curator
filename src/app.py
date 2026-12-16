@@ -37,7 +37,8 @@ from src.api.admin_page import (
     logout_submit,
 )
 from src.api.guards import require_operational
-from src.api.page_notes import create_page_note, transcribe
+from src.api.page_notes import create_page_note, delete_page_note
+from src.api.voice import voice_channel
 from src.db.access import Database
 from src.db.retention import retention_loop
 from src.ext.channel import ext_channel
@@ -71,14 +72,9 @@ async def healthz(request: Request) -> JSONResponse:
 
 
 async def _http_exception(request: Request, exc: HTTPException) -> Response:
-    """HTTPException renderer: a DICT ``detail`` becomes a JSON body, everything else
-    keeps Starlette's plain-text default. ``/api/transcribe`` raises a 502 with
-    ``{"ok", "error", "message"}`` — a structured body the extension reads — while
-    string-detail 4xx/5xx responses render unchanged."""
+    """HTTPException renderer: the string ``detail`` is the plain-text body."""
     if exc.status_code in {204, 304}:
         return Response(status_code=exc.status_code, headers=exc.headers)
-    if isinstance(exc.detail, dict):
-        return JSONResponse(exc.detail, status_code=exc.status_code, headers=exc.headers)
     return PlainTextResponse(
         exc.detail, status_code=exc.status_code, headers=exc.headers
     )
@@ -141,10 +137,11 @@ def create_app(settings) -> Starlette:
         # 307, not 301: a permanent redirect would stick in every browser.
         Route("/", lambda _r: RedirectResponse("/admin", status_code=307), methods=["GET"]),
         Route("/healthz", healthz, methods=["GET"]),
-        # Page notes left with Tack (§16 item 26): the extension's "Send to agent" stores
-        # an export, and a voice note is turned into text through Groq Whisper.
+        # Page notes left with Tack (§16 item 26): the extension posts each saved note
+        # alone and can delete one it sent; /api/voice relays dictation to the recognizer.
         Route("/api/page_notes", create_page_note, methods=["POST"]),
-        Route("/api/transcribe", transcribe, methods=["POST"]),
+        Route("/api/page_notes/{id:int}", delete_page_note, methods=["DELETE"]),
+        WebSocketRoute("/api/voice", voice_channel),
         # Enrollment JSON API (§13). ADMIN-only (ADMIN_TOKEN / MCP): the operator opens /
         # reads / closes the enrollment window and lists/revokes instances. There is no
         # approve/reject pair and no pending list — an enroll_request with a valid code

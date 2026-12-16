@@ -1,6 +1,6 @@
 """Synchronous ``fn(conn)`` bodies for the ``page_notes`` table (§16 item 26).
 
-A row is one Tack export the extension sent from a page; Claude reads the open ones and
+A row is one note the extension sent from a page; Claude reads the open ones and
 marks them done. Each function runs inside one ``Database.write`` / ``Database.read`` call
 (no ``await`` inside; Фаза 2 contract).
 """
@@ -14,7 +14,7 @@ def insert_page_note(
     conn: sqlite3.Connection, instance_id: str, url: str, title: str, md: str,
     count: int, created_at: int,
 ) -> int:
-    """Store one export and return its id."""
+    """Store one note and return its id."""
     cur = conn.execute(
         "INSERT INTO page_notes (instance_id, url, title, md, count, created_at) "
         "VALUES (?, ?, ?, ?, ?, ?)",
@@ -60,3 +60,12 @@ def mark_page_notes_done(conn: sqlite3.Connection, ids: list[int], done_at: int)
         (done_at, *ids),
     )
     return int(cur.rowcount or 0)
+
+
+def delete_page_note(conn: sqlite3.Connection, instance_id: str, note_id: int) -> bool:
+    """Delete the note ``note_id`` when ``instance_id`` sent it (open or done); ``False``
+    when that instance has no such note."""
+    cur = conn.execute(
+        "DELETE FROM page_notes WHERE id = ? AND instance_id = ?", (note_id, instance_id)
+    )
+    return bool(cur.rowcount)

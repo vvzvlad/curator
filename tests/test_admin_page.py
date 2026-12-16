@@ -298,8 +298,7 @@ def test_page_uses_textcontent_and_no_unbounded_client_string_reaches_it(tmp_pat
 def test_error_detail_reaches_the_console_not_just_the_status(tmp_path):
     """A refusal carries a WRITTEN reason and the console must be able to print it.
 
-    ``_http_exception`` (src/app.py) renders a dict ``detail`` as JSON and every other
-    ``detail`` as PLAIN TEXT, e.g. a revoke of an unknown id says there is no such instance.
+    ``_http_exception`` (src/app.py) renders ``detail`` as PLAIN TEXT, e.g. a revoke of an unknown id says there is no such instance.
     Both ``apiSend`` and ``apiGet`` must route the body through ONE helper
     that reads it as text.
 

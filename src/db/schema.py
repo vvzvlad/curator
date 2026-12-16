@@ -309,10 +309,10 @@ _V7_STATEMENTS: list[str] = [
 ]
 
 # --- Version 8: page notes left with Tack (§16 item 26) ----------------------
-# One row per "Send to agent" from the Tack toolbar the extension injects into a page:
-# ``md`` is Tack's whole Markdown export, ``count`` how many notes it holds. Claude reads open rows through the MCP
-# ``list_page_notes`` and closes them with ``mark_page_notes_done``, which sets
-# ``done_at``; NULL means not applied yet.
+# One row per note: the Tack bar the extension injects into a page sends each note as it
+# is saved (``md`` that note, ``count`` 1), and the same instance may delete it. Claude
+# reads open rows through the MCP ``list_page_notes`` and closes them with
+# ``mark_page_notes_done``, which sets ``done_at``; NULL means not applied yet.
 _V8_STATEMENTS: list[str] = [
     """
     CREATE TABLE page_notes (

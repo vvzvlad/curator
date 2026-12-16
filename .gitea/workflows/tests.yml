@@ -38,7 +38,7 @@ jobs:
     - name: Run tests
       env:
         ADMIN_TOKEN: test-admin-token       # required ENV so importing settings works
-        GROQ_API_KEY: test-groq-key         # required ENV; tests mock the Groq call
+        ASR_URL: ws://127.0.0.1:9           # required ENV; tests run their own fake recognizer
       run: pytest --tb=short -q
 
   # Extension (MV3) tests: independent Node/vitest toolchain under extension/.

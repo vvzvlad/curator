@@ -12,6 +12,9 @@ volumes:
 networks:
   docker_main_net:
     external: true
+  # The hqc stack's own network: the speech recognizer hqc-asr is reachable only there.
+  hqc_default:
+    external: true
 
 services:
   curator:
@@ -42,12 +45,13 @@ services:
       # value fails startup (§4). Instances authenticate by a per-install secret entered
       # during enrollment, not by any value set here.
       ADMIN_TOKEN: ZZZ
-      # Groq key for voice-note transcription (POST /api/transcribe). REQUIRED — an empty
-      # value fails startup (§4).
-      GROQ_API_KEY: XXX
+      # Speech recognizer for dictation (/api/voice): it lives in the hqc stack's network.
+      # REQUIRED — an empty value fails startup (§4).
+      ASR_URL: ws://hqc-asr:8000
       TZ: Europe/Moscow
     networks:
       - docker_main_net
+      - hqc_default
     logging:
       driver: "json-file"
       options:
@@ -55,6 +59,8 @@ services:
         max-size: 10m
     labels:
       traefik.enable: "true"
+      # Two networks: Traefik must reach the container over the one it shares with it.
+      traefik.docker.network: docker_main_net
       traefik.http.routers.curator.rule: Host(`curator.example.com`)
       traefik.http.services.curator.loadBalancer.server.port: 8000
       traefik.http.routers.curator.entrypoints: websecure
