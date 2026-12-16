@@ -161,9 +161,12 @@ pinned anywhere, so adding a machine never means editing the server's environmen
   only an instance secret: `ADMIN_TOKEN` gets 403 there. REQUIRED; an empty value fails
   startup (§4). There is **no shared /ext token** — instances authenticate by a
   per-install secret entered during enrollment (§7).
-- **`GROQ_API_KEY`** — the Groq key `POST /api/transcribe` uses to turn a voice note left
-  with Tack into text (Whisper). REQUIRED; an empty value fails startup (§4). The
-  container calls `https://api.groq.com` directly.
+- **`ASR_URL`** — the `ws://` / `wss://` address of the speech recognizer `/api/voice`
+  relays dictation to (a server speaking the OpenAI Realtime transcription protocol; in
+  production the GigaAM container `hqc-asr` of the hqc stack, `ws://hqc-asr:8000`, so the
+  container also joins that stack's network `hqc_default`, and the Traefik label
+  `traefik.docker.network` pins the routing to `docker_main_net`). REQUIRED; an empty
+  value fails startup (§4).
 - **One volume**, `curator` → `/app/data`, holding **all** mutable state (the project
   convention is "all mutable state goes under `data/`"): `/app/data/curator.db` (+ WAL),
   the DB. The service makes no copies of it; back the volume up yourself if you need to.

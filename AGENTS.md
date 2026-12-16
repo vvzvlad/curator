@@ -3,8 +3,9 @@
 MCP over the owner's Brave instances, each an isolated profile with its own cookies and
 logins: an MV3 extension in every instance holds a WSS channel to a Python service, and the
 service hands the agent tab-control tools over MCP. It also stores Tack page notes and
-transcribes voice notes. The service does nothing to tabs by itself — every action is an
-agent call — and the popup's agent switch cuts the agent off. The design spec is
+relays dictation to a speech recognizer (`/api/voice` → `ASR_URL`). The service does
+nothing to tabs by itself — every action is an agent call — and the popup's agent switch
+cuts the agent off. The design spec is
 `docs/architecture.md`; code comments cite its sections as `§N`.
 
 ## Layout
@@ -22,7 +23,7 @@ agent call — and the popup's agent switch cuts the agent off. The design spec 
 All routine actions go through the `Makefile` (`make help`). Python always runs in the
 local `.venv` that `make` creates.
 ```bash
-make env               # .env from .env.example (ADMIN_TOKEN, GROQ_API_KEY)
+make env               # .env from .env.example (ADMIN_TOKEN, ASR_URL)
 make test              # pytest
 make run               # python main.py
 make dev-bundle        # rebuild the bundle the browser loads, in place
