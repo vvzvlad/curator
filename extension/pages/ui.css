@@ -239,7 +239,7 @@ code {
   cursor: default;
 }
 
-/* The popup's agent switch, above «Разметить страницу». OFF is painted in the danger
+/* The popup's agent switch, above the markup buttons. OFF is painted in the danger
    colour so a switched-off agent is not mistaken for a working one; --sp-on-accent on
    --sp-danger clears 4.5:1 in both themes (5.6 light, 11 dark). */
 #agent {
@@ -248,6 +248,10 @@ code {
 
 #agent.is-off {
   background: var(--sp-danger);
+}
+
+#tack-start {
+  margin: 0 0 10px;
 }
 
 .ui-checkbox {

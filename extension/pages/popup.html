@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="ru">
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -14,8 +14,8 @@
   <body class="ui-popup">
     <!--
       The toolbar popup. The script is external (popup.js) because the extension_pages
-      CSP is `script-src 'self'`. The ids are the contract with popup.js: agent, tack,
-      status.
+      CSP is `script-src 'self'`. The ids are the contract with popup.js: agent, tack-start,
+      tack-end, status.
     -->
     <main class="ui-page">
       <!--
@@ -25,10 +25,12 @@
       -->
       <button class="ui-button" id="agent" disabled>Агент: …</button>
       <!--
-        Page notes (§16 item 26): puts Tack on this tab for comments the agent picks up.
-        It needs no enrolment to open, only to send.
+        Page notes (§16 item 26): markup on this tab for comments the agent picks up. It
+        needs no enrolment to start, only to send. popup.js enables the one that makes
+        sense once it knows whether markup is on.
       -->
-      <button class="ui-button" id="tack">📌 Разметить страницу</button>
+      <button class="ui-button" id="tack-start" disabled>Запустить разметку</button>
+      <button class="ui-button" id="tack-end" disabled>Закончить разметку</button>
       <p class="ui-status" id="status" role="status" aria-live="polite"></p>
     </main>
     <script src="popup.js" type="module"></script>

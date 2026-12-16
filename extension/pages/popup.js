@@ -1,7 +1,8 @@
 // The toolbar popup. At the top, the agent access switch: one click turns the agent's
 // access to this browser off (the service worker closes the /ext connection and detaches
-// every debugger session) or back on. Below it, «📌 Разметить страницу» puts Tack on the
-// active tab for page notes (§16 item 26). The script is external because the
+// every debugger session) or back on. Below it, «Запустить разметку» and «Закончить
+// разметку» turn page-notes markup on and off for the active tab (§16 item 26); the one
+// that makes no sense for the tab's state is disabled. The script is external because the
 // extension_pages CSP forbids inline scripts.
 //
 // Pure functions are exported for unit tests; DOM wiring runs only in a document.
@@ -14,7 +15,7 @@ export function agentLabel(enabled) {
 // asks for the flip. Resolves to the state the worker now holds.
 export async function setAgent(chromeApi, enabled) {
   const res = await chromeApi.runtime.sendMessage({ type: "set_agent_enabled", enabled });
-  if (!res || !res.ok) throw new Error((res && res.error) || "the extension did not answer");
+  if (!res || !res.ok) throw new Error((res && res.error) || "расширение не ответило");
   return res.enabled;
 }
 
@@ -23,13 +24,22 @@ export async function getActiveTab(chromeApi) {
   return tabs && tabs[0];
 }
 
-// «📌 Разметить страницу» (§16 item 26): the worker injects Tack into this tab; the popup
-// closes so the page is what the human sees next. A refusal (a chrome:// tab cannot be
-// scripted) stays on screen instead.
-export async function activateTack(chromeApi, win) {
+// Is markup on for this tab? The worker keeps the state.
+export async function tackIsOn(chromeApi, tab) {
+  const res = await chromeApi.runtime.sendMessage({ type: "tack_state", tabId: tab && tab.id });
+  if (!res || typeof res.on !== "boolean") {
+    throw new Error((res && res.error) || "расширение не ответило");
+  }
+  return res.on;
+}
+
+// «Запустить разметку» / «Закончить разметку»: the worker injects Tack into this tab (or
+// takes it off); the popup closes so the page is what the human sees next. A refusal (a
+// chrome:// tab cannot be scripted) stays on screen instead.
+export async function tackCommand(chromeApi, win, type) {
   const tab = await getActiveTab(chromeApi);
-  const res = await chromeApi.runtime.sendMessage({ type: "tack_activate", tabId: tab && tab.id });
-  if (!res || !res.ok) throw new Error((res && res.error) || "the extension did not answer");
+  const res = await chromeApi.runtime.sendMessage({ type, tabId: tab && tab.id });
+  if (!res || !res.ok) throw new Error((res && res.error) || "расширение не ответило");
   win.close();
 }
 
@@ -40,13 +50,31 @@ export async function init(doc, chromeApi) {
     if (status) status.textContent = t;
   };
 
-  const tackBtn = doc.getElementById("tack");
-  if (tackBtn) {
-    tackBtn.addEventListener("click", () =>
-      activateTack(chromeApi, doc.defaultView).catch((e) =>
-        setStatus("Cannot put Tack on this tab: " + (e && e.message)),
+  const startBtn = doc.getElementById("tack-start");
+  const endBtn = doc.getElementById("tack-end");
+  if (startBtn && endBtn) {
+    startBtn.addEventListener("click", () =>
+      tackCommand(chromeApi, doc.defaultView, "tack_start").catch((e) =>
+        setStatus("Не удалось запустить разметку на этой вкладке: " + (e && e.message)),
       ),
     );
+    endBtn.addEventListener("click", () =>
+      tackCommand(chromeApi, doc.defaultView, "tack_end").catch((e) =>
+        setStatus("Не удалось закончить разметку: " + (e && e.message)),
+      ),
+    );
+    // Both stay in place; until the worker has said whether markup is on, neither works.
+    const showTack = (on) => {
+      startBtn.disabled = on;
+      endBtn.disabled = !on;
+    };
+    getActiveTab(chromeApi)
+      .then((tab) => tackIsOn(chromeApi, tab))
+      .then(showTack)
+      .catch((e) => {
+        showTack(false);
+        setStatus("Не удалось узнать, включена ли разметка: " + (e && e.message));
+      });
   }
 
   const agentBtn = doc.getElementById("agent");
@@ -65,7 +93,7 @@ export async function init(doc, chromeApi) {
       showAgent(await setAgent(chromeApi, !agentOn));
     } catch (e) {
       agentBtn.disabled = false;
-      setStatus("Cannot switch the agent: " + (e && e.message));
+      setStatus("Не удалось переключить агента: " + (e && e.message));
     }
   });
   // The button stays disabled until the worker has said which way the switch stands.
@@ -76,7 +104,7 @@ export async function init(doc, chromeApi) {
     res = null;
   }
   if (res && typeof res.enabled === "boolean") showAgent(res.enabled);
-  else setStatus("Cannot read the agent switch: " + ((res && res.error) || "the extension did not answer"));
+  else setStatus("Не удалось узнать положение выключателя агента: " + ((res && res.error) || "расширение не ответило"));
 }
 
 // Auto-run in the extension page; never at import under vitest (node, no document).

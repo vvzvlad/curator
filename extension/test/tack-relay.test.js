@@ -31,8 +31,20 @@ function inject(win, runtime) {
   vm.runInNewContext(SRC, { window: win, chrome: { runtime } });
 }
 
+// The runtime also keeps the onMessage listeners the relay adds for the worker's pushes.
 function runtime(answer = { ok: true, id: 7 }) {
-  return { id: "ext-id", sendMessage: vi.fn(async () => answer) };
+  const rt = {
+    id: "ext-id",
+    sendMessage: vi.fn(async () => answer),
+    pushListeners: [],
+    onMessage: {
+      addListener: (fn) => rt.pushListeners.push(fn),
+      removeListener: (fn) => {
+        rt.pushListeners = rt.pushListeners.filter((l) => l !== fn);
+      },
+    },
+  };
+  return rt;
 }
 
 const flush = () => new Promise((r) => setTimeout(r, 0));
@@ -54,10 +66,23 @@ describe("tack-relay: what passes from the page to the worker", () => {
     expect(win.posted).toEqual([{ tackReply: { ok: true, id: 7 }, id: "tack-1" }]);
   });
 
-  it("maps the three voice types and nothing else", async () => {
+  it("maps state to tack_page_state", async () => {
+    const win = fakeWindow();
+    const rt = runtime({ ok: true, on: false });
+    inject(win, rt);
+    dispatch(win, { tack: "state", id: "s1", payload: null });
+    await flush();
+    expect(rt.sendMessage.mock.calls.map((c) => c[0])).toEqual([{ type: "tack_page_state" }]);
+    expect(win.posted).toEqual([{ tackReply: { ok: true, on: false }, id: "s1" }]);
+  });
+
+  it("maps delete, pause, end and the voice types, and nothing else", async () => {
     const win = fakeWindow();
     const rt = runtime({ ok: true });
     inject(win, rt);
+    dispatch(win, { tack: "delete", id: "d1", payload: { id: 12, extra: "dropped" } });
+    dispatch(win, { tack: "pause", id: "p1", payload: { paused: true } });
+    dispatch(win, { tack: "end", id: "e1", payload: null });
     dispatch(win, { tack: "voice-start", id: "a" });
     dispatch(win, { tack: "voice-stop", id: "b" });
     dispatch(win, { tack: "voice-cancel", id: "b2" });
@@ -69,6 +94,9 @@ describe("tack-relay: what passes from the page to the worker", () => {
     dispatch(win, { tack: "send" });
     await flush();
     expect(rt.sendMessage.mock.calls.map((c) => c[0])).toEqual([
+      { type: "tack_delete", id: 12 },
+      { type: "tack_pause", paused: true },
+      { type: "tack_end" },
       { type: "tack_voice_start" },
       { type: "tack_voice_stop" },
       { type: "tack_voice_cancel" },
@@ -86,11 +114,47 @@ describe("tack-relay: what passes from the page to the worker", () => {
 
   it("answers a failed worker call with {ok:false, error} so Tack is not left waiting", async () => {
     const win = fakeWindow();
-    const rt = { id: "ext-id", sendMessage: vi.fn(async () => { throw new Error("no worker"); }) };
+    const rt = { ...runtime(), sendMessage: vi.fn(async () => { throw new Error("no worker"); }) };
     inject(win, rt);
     dispatch(win, { tack: "voice-start", id: "v" });
     await flush();
     expect(win.posted).toEqual([{ tackReply: { ok: false, error: "no worker" }, id: "v" }]);
+  });
+});
+
+// Dictation events the worker pushes: from the extension itself, to the page.
+describe("tack-relay: the worker's pushes reach the page", () => {
+  const FROM_WORKER = { id: "ext-id" };
+  const push = (rt, message, sender) => rt.pushListeners.forEach((l) => l(message, sender));
+
+  it("a {tackVoice} push from the extension is posted to the window", () => {
+    const win = fakeWindow();
+    const rt = runtime();
+    inject(win, rt);
+    push(rt, { tackVoice: { said: "привет" } }, FROM_WORKER);
+    push(rt, { tackVoice: { error: "обрыв" } }, FROM_WORKER);
+    expect(win.posted).toEqual([{ tackVoice: { said: "привет" } }, { tackVoice: { error: "обрыв" } }]);
+  });
+
+  it("is not taken from a tab, from another extension, or without a tackVoice", () => {
+    const win = fakeWindow();
+    const rt = runtime();
+    inject(win, rt);
+    push(rt, { tackVoice: { said: "x" } }, { id: "ext-id", tab: { id: 1 } });
+    push(rt, { tackVoice: { said: "x" } }, { id: "other-ext" });
+    push(rt, { other: 1 }, FROM_WORKER);
+    push(rt, null, FROM_WORKER);
+    expect(win.posted).toEqual([]);
+  });
+
+  it("a second injection unhooks the first copy's push listener — no doubled words", () => {
+    const win = fakeWindow();
+    const rt = runtime();
+    inject(win, rt);
+    inject(win, rt);
+    expect(rt.pushListeners).toHaveLength(1);
+    push(rt, { tackVoice: { said: "a" } }, FROM_WORKER);
+    expect(win.posted).toEqual([{ tackVoice: { said: "a" } }]);
   });
 });
 
@@ -109,6 +173,17 @@ describe("tack-relay: a recording left running when the page goes away", () => {
     expect(sent(rt)).toEqual(["tack_voice_start", "tack_voice_cancel"]);
     hide(win); // a second pagehide (bfcache, then unload) does not cancel twice
     expect(sent(rt)).toEqual(["tack_voice_start", "tack_voice_cancel"]);
+  });
+
+  it("a failure push ends the dictation: a later pagehide cancels nothing", async () => {
+    const win = fakeWindow();
+    const rt = runtime({ ok: true });
+    inject(win, rt);
+    dispatch(win, { tack: "voice-start", id: "a" });
+    await flush();
+    rt.pushListeners[0]({ tackVoice: { error: "обрыв" } }, { id: "ext-id" });
+    hide(win);
+    expect(sent(rt)).toEqual(["tack_voice_start"]);
   });
 
   it("nothing is cancelled when no recording runs", async () => {
@@ -138,7 +213,7 @@ describe("tack-relay: a recording left running when the page goes away", () => {
     // {ok:true} still marks the recording, so leaving the page stops it.
     const win = fakeWindow();
     let answer;
-    const rt = { id: "ext-id", sendMessage: vi.fn(() => new Promise((r) => (answer = r))) };
+    const rt = { ...runtime(), sendMessage: vi.fn(() => new Promise((r) => (answer = r))) };
     inject(win, rt);
     dispatch(win, { tack: "voice-start", id: "late" });
     answer({ ok: true });
@@ -188,7 +263,7 @@ describe("tack-relay: re-injection", () => {
 
   it("a copy whose extension was reloaded unhooks itself and stays silent", async () => {
     const win = fakeWindow();
-    const dead = { sendMessage: vi.fn() }; // an orphaned content script: runtime.id is gone
+    const dead = { ...runtime(), id: undefined, sendMessage: vi.fn() }; // an orphaned content script: runtime.id is gone
     inject(win, dead);
     dispatch(win, { tack: "send", id: "z", payload: {} });
     await flush();

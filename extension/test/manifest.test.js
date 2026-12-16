@@ -19,13 +19,13 @@ describe("manifest permissions", () => {
       // `idle` gates the activity tick (src/activity-map.js). `debugger` is the chrome.debugger
       // (CDP) path (§12), gated at the edge by the single JS & Debugger checkbox. `downloads`
       // backs `download_file` and `stop_trace` (§6). `offscreen` is the hidden document that
-      // records Tack voice notes (§16 item 26).
+      // streams Tack dictation (§16 item 26).
       ["alarms", "debugger", "downloads", "idle", "offscreen", "scripting", "storage", "tabs"].sort(),
     );
   });
 
   it("the //permissions comment says what offscreen is for", () => {
-    expect(manifest["//permissions"]).toMatch(/`offscreen` backs Tack voice notes/);
+    expect(manifest["//permissions"]).toMatch(/`offscreen` backs Tack dictation/);
   });
 });
 

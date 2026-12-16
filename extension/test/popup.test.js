@@ -1,6 +1,8 @@
 import { describe, it, expect, vi } from "vitest";
 import { init } from "../pages/popup.js";
 
+const settle = () => new Promise((r) => setTimeout(r, 0));
+
 function fakeEl(tag = "div") {
   return {
     tag,
@@ -20,7 +22,7 @@ function fakeEl(tag = "div") {
 
 function fakeDoc() {
   const els = {};
-  for (const id of ["agent", "tack", "status"]) els[id] = fakeEl();
+  for (const id of ["agent", "tack-start", "tack-end", "status"]) els[id] = fakeEl();
   return { els, getElementById: (id) => els[id], defaultView: { close: vi.fn() } };
 }
 
@@ -68,31 +70,65 @@ describe("the agent access switch", () => {
     await init(doc, popupChrome(switchWorker({ refuse: "storage is full" })));
     await doc.els.agent._click();
     expect(doc.els.agent.textContent).toBe("Агент: включён");
-    expect(doc.els.status.textContent).toBe("Cannot switch the agent: storage is full");
+    expect(doc.els.status.textContent).toBe("Не удалось переключить агента: storage is full");
   });
 });
 
-// --- «📌 Разметить страницу» (§16 item 26) ------------------------------------
-describe("the page-notes button", () => {
-  it("asks the worker to put Tack on THIS tab, then closes the popup", async () => {
-    const sendMessage = vi.fn(async (msg) => (msg.type === "tack_activate" ? { ok: true } : null));
+// --- «Запустить разметку» / «Закончить разметку» (§16 item 26) -----------------
+// A worker that knows whether the tab is marked and answers the start/end commands.
+function markupWorker({ on = false, start = { ok: true }, end = { ok: true } } = {}) {
+  return vi.fn(async (msg) => {
+    if (msg.type === "tack_state") return { on };
+    if (msg.type === "tack_start") return start;
+    if (msg.type === "tack_end") return end;
+    return null;
+  });
+}
+
+describe("the markup buttons", () => {
+  it("an unmarked tab: only «Запустить» works; a marked one: only «Закончить»", async () => {
+    for (const on of [false, true]) {
+      const sendMessage = markupWorker({ on });
+      const doc = fakeDoc();
+      await init(doc, popupChrome(sendMessage));
+      await settle();
+      expect(sendMessage).toHaveBeenCalledWith({ type: "tack_state", tabId: 31 });
+      expect(doc.els["tack-start"].disabled).toBe(on);
+      expect(doc.els["tack-end"].disabled).toBe(!on);
+    }
+  });
+
+  it("«Запустить разметку» asks the worker to mark THIS tab, then closes the popup", async () => {
+    const sendMessage = markupWorker();
     const doc = fakeDoc();
     await init(doc, popupChrome(sendMessage));
-    await doc.els.tack._click();
-    expect(sendMessage).toHaveBeenCalledWith({ type: "tack_activate", tabId: 31 });
+    await doc.els["tack-start"]._click();
+    expect(sendMessage).toHaveBeenCalledWith({ type: "tack_start", tabId: 31 });
     expect(doc.defaultView.close).toHaveBeenCalled();
   });
 
-  it("a refused injection stays on screen and the popup stays open", async () => {
+  it("«Закончить разметку» asks the worker to end it on THIS tab, then closes the popup", async () => {
+    const sendMessage = markupWorker({ on: true });
     const doc = fakeDoc();
-    await init(
-      doc,
-      popupChrome(async (msg) =>
-        msg.type === "tack_activate" ? { ok: false, error: "Cannot access a chrome:// URL" } : null,
-      ),
+    await init(doc, popupChrome(sendMessage));
+    await doc.els["tack-end"]._click();
+    expect(sendMessage).toHaveBeenCalledWith({ type: "tack_end", tabId: 31 });
+    expect(doc.defaultView.close).toHaveBeenCalled();
+  });
+
+  it("a refusal stays on screen in Russian and the popup stays open", async () => {
+    const doc = fakeDoc();
+    await init(doc, popupChrome(markupWorker({ start: { ok: false, error: "Cannot access a chrome:// URL" } })));
+    await doc.els["tack-start"]._click();
+    expect(doc.els.status.textContent).toBe(
+      "Не удалось запустить разметку на этой вкладке: Cannot access a chrome:// URL",
     );
-    await doc.els.tack._click();
-    expect(doc.els.status.textContent).toBe("Cannot put Tack on this tab: Cannot access a chrome:// URL");
     expect(doc.defaultView.close).not.toHaveBeenCalled();
+
+    const doc2 = fakeDoc();
+    await init(doc2, popupChrome(markupWorker({ on: true, end: { ok: false, error: "нет ответа" } })));
+    await doc2.els["tack-end"]._click();
+    expect(doc2.els.status.textContent).toBe("Не удалось закончить разметку: нет ответа");
+    expect(doc2.defaultView.close).not.toHaveBeenCalled();
   });
 });

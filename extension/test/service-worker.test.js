@@ -295,23 +295,183 @@ describe("Tack page requests: routed by sender", () => {
     expect(fetchCalls.some((c) => c.url.includes("/api/page_notes"))).toBe(false);
   });
 
-  it("tack_activate from the popup injects into the tab it names", async () => {
-    await loadServiceWorker();
-    chrome.__state.tabs.push({ id: 9, url: "http://localhost:5299/" });
+  // The scripts the worker injects into a tab: [tabId, world, what] per executeScript call.
+  function spyInjections() {
     const seen = [];
     const real = chrome.scripting.executeScript;
     chrome.scripting.executeScript = async (inj) => {
       seen.push(inj);
       return real(inj);
     };
-    const { async, answered } = send({ type: "tack_activate", tabId: 9 }, POPUP);
+    return seen;
+  }
+  const stored = async () => (await chrome.storage.session.get("tackTabs")).tackTabs;
+
+  it("tack_start from the popup marks the tab, injects into it and keeps the state in storage.session", async () => {
+    await loadServiceWorker();
+    chrome.__state.tabs.push({ id: 9, url: "http://localhost:5299/" });
+    const seen = spyInjections();
+    const { async, answered } = send({ type: "tack_start", tabId: 9 }, POPUP);
     expect(async).toBe(true);
     expect(await answered).toEqual({ ok: true });
     expect(seen.map((i) => [i.target.tabId, i.world])).toEqual([
-      [9, "MAIN"], [9, "MAIN"], [9, "ISOLATED"], [9, "MAIN"],
+      [9, "ISOLATED"], [9, "MAIN"], [9, "MAIN"], [9, "MAIN"],
     ]);
-    // ...and a website frame cannot trigger an injection.
-    expect(send({ type: "tack_activate", tabId: 9 }, PAGE).async).toBe(false);
+    expect((await stored())[9]).toEqual({ paused: false, since: expect.any(Number) });
+    const { answered: state } = send({ type: "tack_state", tabId: 9 }, POPUP);
+    expect(await state).toEqual({ on: true });
+    // ...and a website frame cannot trigger an injection, end or state read.
+    for (const type of ["tack_start", "tack_state"]) {
+      expect(send({ type, tabId: 9 }, PAGE).async).toBe(false);
+    }
+  });
+
+  it("tack_start on a tab that cannot be scripted answers the error and leaves nothing marked", async () => {
+    await loadServiceWorker();
+    const { answered } = send({ type: "tack_start", tabId: 77 }, POPUP); // no such tab
+    expect(await answered).toEqual({ ok: false, error: "No tab with id: 77." });
+    expect(await stored()).toEqual({});
+  });
+
+  it("tack_end from the popup drops the state and takes the bar off", async () => {
+    await loadServiceWorker();
+    chrome.__state.tabs.push({ id: 9, url: "http://localhost:5299/" });
+    await send({ type: "tack_start", tabId: 9 }, POPUP).answered;
+    const seen = spyInjections();
+    expect(await send({ type: "tack_end", tabId: 9 }, POPUP).answered).toEqual({ ok: true });
+    expect(await stored()).toEqual({});
+    expect(seen.map((i) => [i.world, i.func.name])).toEqual([["MAIN", "tackOff"]]);
+    expect(await send({ type: "tack_state", tabId: 9 }, POPUP).answered).toEqual({ on: false });
+  });
+
+  it("tack_pause and tack_end from the page change the sender tab's state", async () => {
+    await loadServiceWorker();
+    chrome.__state.tabs.push({ id: 3, url: "http://localhost:5299/" });
+    await send({ type: "tack_start", tabId: 3 }, POPUP).answered;
+    expect(await send({ type: "tack_pause", paused: true }, PAGE).answered).toEqual({ ok: true });
+    expect((await stored())[3].paused).toBe(true);
+    expect(await send({ type: "tack_end" }, PAGE).answered).toEqual({ ok: true });
+    expect(await stored()).toEqual({});
+  });
+
+  it("a marked tab finishing a load is injected again with its stored state", async () => {
+    await loadServiceWorker();
+    chrome.__state.tabs.push({ id: 9, url: "http://localhost:5299/" }, { id: 10, url: "http://b/" });
+    await send({ type: "tack_start", tabId: 9 }, POPUP).answered;
+    await send({ type: "tack_pause", paused: true }, { ...PAGE, tab: { id: 9 } }).answered;
+    const seen = spyInjections();
+    chrome.tabs.onUpdated._emit(9, { status: "loading" }, {});
+    chrome.tabs.onUpdated._emit(10, { status: "complete" }, {}); // not marked
+    chrome.tabs.onUpdated._emit(9, { status: "complete" }, {});
+    await settle();
+    expect(seen.map((i) => i.target.tabId)).toEqual([9, 9, 9, 9]);
+    expect(seen[1].args).toEqual([{ paused: true, since: expect.any(Number) }]);
+  });
+
+  it("a failed re-injection is logged, not thrown", async () => {
+    await loadServiceWorker();
+    chrome.__state.tabs.push({ id: 9, url: "http://localhost:5299/" });
+    await send({ type: "tack_start", tabId: 9 }, POPUP).answered;
+    chrome.__state.tabs.length = 0; // the tab went away under the load event
+    chrome.tabs.onUpdated._emit(9, { status: "complete" }, {});
+    await settle();
+    expect(errorSpy.mock.calls.some((c) => String(c[0]).includes("tack re-injection failed"))).toBe(true);
+  });
+
+  it("a closed tab loses its state", async () => {
+    await loadServiceWorker();
+    chrome.__state.tabs.push({ id: 9, url: "http://localhost:5299/" });
+    await send({ type: "tack_start", tabId: 9 }, POPUP).answered;
+    chrome.tabs.onRemoved._emit(9);
+    await settle();
+    expect(await stored()).toEqual({});
+  });
+
+  it("tack_delete from a website frame sends DELETE with the instance Bearer", async () => {
+    const { fetchCalls } = await loadServiceWorker();
+    expect(await send({ type: "tack_delete", id: 11 }, PAGE).answered).toEqual({ ok: true });
+    const call = fetchCalls.find((c) => c.opts && c.opts.method === "DELETE");
+    expect(call.url).toBe("https://host.example/api/page_notes/11");
+    expect(call.opts.headers.Authorization).toBe("Bearer " + SECRET_HEX);
+  });
+
+  describe("dictation", () => {
+    const OFFSCREEN = { url: "chrome-extension://mock-id/pages/offscreen.html", id: "mock-id" };
+
+    it("start opens the document and gives it the socket address, the secret and the sender's tab", async () => {
+      await loadServiceWorker();
+      expect(await send({ type: "tack_voice_start" }, PAGE).answered).toEqual({ ok: true });
+      expect(chrome.offscreen._open).toBe(true);
+      expect(chrome.runtime._sent).toEqual([
+        {
+          target: "tack-offscreen",
+          type: "start",
+          url: "wss://host.example/api/voice",
+          secret: SECRET_HEX,
+          tabId: 3,
+        },
+      ]);
+    });
+
+    it("stop and cancel close the document", async () => {
+      await loadServiceWorker();
+      chrome.runtime._answer = (m) => (m.type === "stop" ? { ok: true, text: "готово" } : { ok: true });
+      await send({ type: "tack_voice_start" }, PAGE).answered;
+      expect(await send({ type: "tack_voice_stop" }, PAGE).answered).toEqual({ ok: true, text: "готово" });
+      expect(chrome.offscreen._open).toBe(false);
+      await send({ type: "tack_voice_start" }, PAGE).answered;
+      expect(await send({ type: "tack_voice_cancel" }, PAGE).answered).toEqual({ ok: true });
+      expect(chrome.offscreen._open).toBe(false);
+      expect(chrome.runtime._sent.map((m) => m.type)).toEqual(["start", "stop", "start", "cancel"]);
+    });
+
+    it("a word pushed by the offscreen document reaches the top frame of its tab", async () => {
+      await loadServiceWorker();
+      chrome.__state.tabs.push({ id: 3, url: "http://localhost:5299/" });
+      const { async } = send({ target: "tack-voice-event", tabId: 3, event: { said: "привет" } }, OFFSCREEN);
+      expect(async).toBe(false);
+      await settle();
+      expect(chrome.tabs._pushed).toEqual([
+        { tabId: 3, message: { tackVoice: { said: "привет" } }, options: { frameId: 0 } },
+      ]);
+    });
+
+    it("a failure while forwarding an event is logged, not left unhandled", async () => {
+      await loadServiceWorker();
+      const log = vi.spyOn(console, "error").mockImplementation(() => {});
+      chrome.__state.tabs.push({ id: 3, url: "http://localhost:5299/" });
+      // no document is open, so closing it after the error push throws
+      send({ target: "tack-voice-event", tabId: 3, event: { error: "обрыв" } }, OFFSCREEN);
+      await settle();
+      expect(log.mock.calls.map((c) => c[0])).toContain("[ext] tack voice event failed:");
+      log.mockRestore();
+    });
+
+    it("is taken from the offscreen document only", async () => {
+      await loadServiceWorker();
+      chrome.__state.tabs.push({ id: 3, url: "http://localhost:5299/" });
+      const event = { target: "tack-voice-event", tabId: 3, event: { said: "x" } };
+      send(event, PAGE); // a website frame
+      send(event, { url: "chrome-extension://mock-id/pages/options.html", tab: { id: 5 } }); // a tab
+      send(event, { url: "http://evil.example/" }); // not the extension
+      await settle();
+      expect(chrome.tabs._pushed).toEqual([]);
+    });
+
+    it("an error push goes to the tab and closes the document; a push to a gone tab is ignored", async () => {
+      await loadServiceWorker();
+      chrome.__state.tabs.push({ id: 3, url: "http://localhost:5299/" });
+      await send({ type: "tack_voice_start" }, PAGE).answered;
+      send({ target: "tack-voice-event", tabId: 3, event: { error: "обрыв" } }, OFFSCREEN);
+      await settle();
+      expect(chrome.tabs._pushed[0].message).toEqual({ tackVoice: { error: "обрыв" } });
+      expect(chrome.offscreen._open).toBe(false);
+
+      await send({ type: "tack_voice_start" }, PAGE).answered;
+      send({ target: "tack-voice-event", tabId: 99, event: { error: "x" } }, OFFSCREEN);
+      await settle();
+      expect(chrome.offscreen._open).toBe(false);
+    });
   });
 });
 

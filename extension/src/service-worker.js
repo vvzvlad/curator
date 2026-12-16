@@ -25,10 +25,17 @@ import {
 } from "./commands.js";
 import {
   TACK_PAGE_TYPES,
-  activateTack,
+  VOICE_EVENT_TARGET,
   chromeTackEnv,
+  dropTab,
+  endTack,
+  forwardVoiceEvent,
   handleTackPageMessage,
   isContentScript,
+  isOffscreenDocument,
+  resumeTack,
+  startTack,
+  tackState,
 } from "./tack-bridge.js";
 import { TICK_MS, RECONNECT_ALARM, TICK_ALARM } from "./constants.js";
 
@@ -48,6 +55,9 @@ const logFail = (p) => {
 // (src/commands.js): a `command` frame is executed against chrome.tabs/windows/
 // scripting + the activity map and answered with a `response` frame.
 const connection = new Connection(chromeEnv(), { buildSnapshot });
+
+const logTackFail = (what, p) =>
+  p.catch((e) => console.error("[ext] tack " + what + " failed:", e));
 
 // Page notes env (§16 item 26): the `/api/*` Bearer is the RAW instance secret (the server
 // hashes it) and the address is the operator setting in storage.local.
@@ -83,6 +93,8 @@ chrome.tabs.onUpdated.addListener((tabId, changeInfo, tab) => {
   // Only a URL change can be a document change; the map link decides whether it
   // is a real origin+path change (activity) or query/fragment churn (not).
   if (changeInfo.url) logFail(onDocumentChange(tabId, changeInfo.url, now()));
+  // A marked tab lost its bar with the old document: put it back.
+  if (changeInfo.status === "complete") logTackFail("re-injection", resumeTack(tackEnv(), tabId));
 });
 
 chrome.tabs.onReplaced.addListener((addedTabId, removedTabId) => {
@@ -91,6 +103,7 @@ chrome.tabs.onReplaced.addListener((addedTabId, removedTabId) => {
 
 chrome.tabs.onRemoved.addListener((tabId) => {
   logFail(onRemoved(tabId));
+  logTackFail("state drop", dropTab(tackEnv(), tabId));
 });
 
 // --- chrome.debugger detach cleanup (§12, set_focus_emulation) --------------
@@ -190,12 +203,18 @@ async function switchAgent(enabled) {
 // switch, page notes, enrollment and connection state.
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || typeof message !== "object") return false;
+  const extensionBase = chrome.runtime.getURL("");
+  // A dictation event is taken from the offscreen document alone.
+  if (message.target === VOICE_EVENT_TARGET) {
+    if (isOffscreenDocument(sender, extensionBase)) logTackFail("voice event", forwardVoiceEvent(tackEnv(), message));
+    return false;
+  }
   // A website's frame (the Tack relay is a content script there) gets the tack_* page
   // requests and nothing else — never the credential — and those requests are taken from
   // nowhere else.
-  if (isContentScript(sender, chrome.runtime.getURL(""))) {
+  if (isContentScript(sender, extensionBase)) {
     if (!TACK_PAGE_TYPES.has(message.type)) return false;
-    handleTackPageMessage(tackEnv(), message).then(sendResponse);
+    handleTackPageMessage(tackEnv(), message, sender.tab.id).then(sendResponse);
     return true; // async response
   }
   if (message.type === "get_agent_enabled") {
@@ -218,13 +237,31 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
       });
     return true; // async response
   }
-  if (message.type === "tack_activate") {
-    // «📌 Разметить страницу» in the popup: Tack + relay into the tab it was pressed on.
-    activateTack(tackEnv(), message.tabId)
+  if (message.type === "tack_start") {
+    // «Запустить разметку» in the popup: Tack + relay into the tab it was pressed on.
+    startTack(tackEnv(), message.tabId)
       .then(sendResponse)
       .catch((e) => {
-        console.error("[ext] tack_activate failed:", e);
+        console.error("[ext] tack_start failed:", e);
         sendResponse({ ok: false, error: String((e && e.message) || e) });
+      });
+    return true; // async response
+  }
+  if (message.type === "tack_end") {
+    endTack(tackEnv(), message.tabId)
+      .then(sendResponse)
+      .catch((e) => {
+        console.error("[ext] tack_end failed:", e);
+        sendResponse({ ok: false, error: String((e && e.message) || e) });
+      });
+    return true; // async response
+  }
+  if (message.type === "tack_state") {
+    tackState(tackEnv(), message.tabId)
+      .then(sendResponse)
+      .catch((e) => {
+        console.error("[ext] tack_state failed:", e);
+        sendResponse({ on: null, error: String((e && e.message) || e) });
       });
     return true; // async response
   }

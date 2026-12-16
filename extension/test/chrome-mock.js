@@ -339,6 +339,14 @@ export function createChromeMock(opts = {}) {
         const canned = { png: "data:image/png;base64,UE5H", jpeg: "data:image/jpeg;base64,SlBH" };
         return canned[fmt];
       },
+      // Messages the worker pushed into a tab: `{tabId, message, options}`; a tab that is
+      // gone rejects, as Chrome does.
+      _pushed: [],
+      sendMessage: async (tabId, message, options) => {
+        await tick();
+        if (!state.tabs.some((t) => t.id === tabId)) throw new Error(`No tab with id: ${tabId}.`);
+        chrome.tabs._pushed.push({ tabId, message, options });
+      },
       onCreated: new FakeEvent(),
       onActivated: new FakeEvent(),
       onUpdated: new FakeEvent(),
@@ -540,6 +548,33 @@ export function createChromeMock(opts = {}) {
       onInstalled: new FakeEvent(),
       onStartup: new FakeEvent(),
       onMessage: new FakeEvent(),
+      // The worker's messages to the offscreen document: `_sent` is the log, `_answer(msg)`
+      // what the document replies. `getContexts` lists the document `offscreen` holds.
+      _sent: [],
+      _answer: () => ({ ok: true }),
+      sendMessage: async (msg) => {
+        await tick();
+        chrome.runtime._sent.push(msg);
+        return chrome.runtime._answer(msg);
+      },
+      getContexts: async () => {
+        await tick();
+        return chrome.offscreen._open ? [{ contextType: "OFFSCREEN_DOCUMENT" }] : [];
+      },
+    },
+    // The one hidden document (`_open`); closing a document that is not there throws, as
+    // Chrome does.
+    offscreen: {
+      _open: false,
+      createDocument: async () => {
+        await tick();
+        chrome.offscreen._open = true;
+      },
+      closeDocument: async () => {
+        await tick();
+        if (!chrome.offscreen._open) throw new Error("No current offscreen document.");
+        chrome.offscreen._open = false;
+      },
     },
   };
 
